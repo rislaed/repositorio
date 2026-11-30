@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.pdm-python
+.venv/
+*.db
+tests/output/
+.env

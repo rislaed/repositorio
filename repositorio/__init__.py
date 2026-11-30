@@ -1,0 +1,83 @@
+"""Repositorio — multi-transport bot for repository event notifications."""
+
+import asyncio
+import logging
+from aiohttp import web
+
+from .consts import WEBHOOK_SERVER_HOST, WEBHOOK_SERVER_PORT, DEBUGGING_ENABLED
+from .database import Database
+from .bot import create_bot, create_dispatcher
+from .server import create_webhook_app
+from .transports import (
+	DiscordTransport,
+	NotificationDispatcher,
+	SingleDiffController,
+	TelegramTransport,
+	create_diff_router,
+)
+from .commands import create_commands_router
+from .commands.repos import set_database as set_repos_db
+from .commands.branches import set_database as set_branches_db
+from .commands.settings import set_database as set_settings_db
+from .commands.group import set_database as set_group_db
+from .utils.avatars import AvatarCache
+
+log = logging.getLogger(__name__)
+
+
+async def start():
+	"""Initialize and start all services."""
+	# Logging
+	logging.basicConfig(
+		level=logging.DEBUG if DEBUGGING_ENABLED else logging.INFO,
+		format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+	)
+
+	# Database
+	db = Database()
+	await db.initialize()
+	log.info("Database initialized")
+
+	# Set database references for command handlers
+	set_repos_db(db)
+	set_branches_db(db)
+	set_settings_db(db)
+	set_group_db(db)
+
+	# Avatar cache
+	avatar_cache = AvatarCache()
+
+	# Telegram bot, transports & unified dispatcher
+	bot = create_bot()
+	dp = create_dispatcher()
+	diff_controller = SingleDiffController()
+	dp.include_router(create_diff_router(diff_controller, bot, db))
+	dp.include_router(create_commands_router())
+
+	dispatcher = NotificationDispatcher(
+		db=db,
+		avatar_cache=avatar_cache,
+		transports={
+			"telegram": TelegramTransport(bot, diff_controller=diff_controller),
+			"discord": DiscordTransport(),
+		},
+	)
+
+	# Webhook server
+	app = create_webhook_app(db, dispatcher)
+	runner = web.AppRunner(app)
+	await runner.setup()
+	site = web.TCPSite(runner, WEBHOOK_SERVER_HOST, WEBHOOK_SERVER_PORT)
+	await site.start()
+	log.info("Webhook server started on %s:%d", WEBHOOK_SERVER_HOST, WEBHOOK_SERVER_PORT)
+
+	try:
+		# Run bot polling (blocks until stopped)
+		log.info("Starting Telegram bot polling...")
+		await dp.start_polling(bot)
+	finally:
+		log.info("Shutting down...")
+		await runner.cleanup()
+		await avatar_cache.close()
+		await db.close()
+		await bot.session.close()

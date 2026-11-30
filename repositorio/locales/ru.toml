@@ -1,0 +1,226 @@
+[meta]
+code = "ru"
+label = "🇷🇺 Русский"
+
+[cards.plurals.commit]
+one = "коммит"
+few = "коммита"
+many = "коммитов"
+
+[cards.plurals.file]
+one = "файл"
+few = "файла"
+many = "файлов"
+
+[cards.duration]
+s = "{n}с"
+m = "{n}м"
+h = "{n}ч"
+
+[cards.push]
+force_pushed = "зафорспушил"
+pushed = "запушил"
+more_commits = "+{count} ещё"
+summary = "{commits} и {files}"
+
+[cards.pr]
+opened = "открыт"
+merged = "смержен"
+closed = "закрыт"
+no_conflicts = "Без конфликтов"
+conflicts = "Есть конфликты"
+checking = "Проверка слияния"
+
+[cards.comment]
+commented = "прокомментировал"
+
+[cards.release]
+released = "выпустил"
+
+[cards.ci]
+passed = "Пайплайн прошёл"
+failed = "Пайплайн упал"
+running = "Пайплайн идёт"
+completed_in = "{status} за {duration}"
+running_for = "Идёт {duration}"
+
+[cards.actions]
+open_in_browser = "🌐 Открыть"
+compare = "🔀"
+commit = "🔗"
+branch = "🌿"
+comment = "💬"
+release = "🚀 {tag}"
+release_short = "🚀"
+pipeline = "⚡"
+pr = "PR #{number}"
+mr = "MR #{number}"
+diff_show = "💻"
+diff_hide = "✖️"
+diff_expired = "Кэш превью диффа устарел"
+
+[bot]
+start = """<b>Repositorio</b> — уведомления о событиях репозиториев в Telegram и Discord.
+
+Команды (в ЛС бота):
+/settings — интерактивные настройки, группы и привязки
+/repos — список подключённых репозиториев
+/add &lt;github|gitlab&gt; &lt;owner/repo&gt; — добавить репозиторий
+/remove &lt;owner/repo&gt; — удалить репозиторий
+/bindings [owner/repo] — управление привязками Telegram и Discord
+/linkgroup [owner/repo] — создать код <code>@bot HASH</code> для привязки группы
+/chat [chat_id] &lt;owner/repo&gt; — привязать Telegram-чат
+/discord &lt;owner/repo&gt; &lt;webhook_url&gt; [events...] — привязать Discord webhook (по умолчанию push)
+/unbind &lt;#id&gt; — удалить привязку
+/branches [#id | [chat_id] owner/repo] [rules...] — фильтр веток (вайтлист / regex / <code>!блеклист</code>)
+/users [#id | [chat_id] owner/repo] [rules...] — фильтр пользователей (вайтлист / regex / <code>!блеклист</code>)
+/events [#id | [chat_id] owner/repo] [types...] — фильтр событий
+/status — текущий статус"""
+
+repos_empty = "Репозитории не настроены. Добавьте первый через /add."
+repos_no_webhook = "нет вебхука"
+add_usage = "Использование: /add &lt;github|gitlab&gt; &lt;owner/repo&gt;"
+add_bad_platform = "Платформа должна быть одной из: {platforms}."
+add_exists = "Репозиторий <code>{repo}</code> уже подключён."
+add_webhook_failed = "Не удалось создать вебхук {platform}: <code>{error}</code>"
+add_success = "✅ Добавлен <code>{repo}</code> ({platform})\nWebhook ID: <code>{webhook_id}</code>\nТекущий чат подписан на все события."
+
+remove_usage = "Использование: /remove &lt;owner/repo&gt;"
+remove_not_found = "Репозиторий <code>{repo}</code> не найден."
+remove_success = "🗑 Удалён <code>{repo}</code> и все его привязки."
+
+branches_usage = "Использование: /branches &lt;#id | [chat_id] owner/repo&gt; [pattern]"
+branches_no_subs = "Для этого репозитория нет привязок."
+branches_header = "Фильтры веток для <code>{repo}</code>:"
+binding_filter_line = "• <b>#{id}</b> {target}: <code>{value}</code>"
+branches_updated = "✅ Фильтр веток для <b>#{id}</b> ({target}, <code>{repo}</code>) установлен: <code>{pattern}</code>"
+sub_missing = "Telegram-привязка для этого чата не найдена. Сначала используйте /chat."
+binding_not_found = "Привязка <code>#{id}</code> не найдена."
+
+events_usage = "Использование: /events &lt;#id | [chat_id] owner/repo&gt; [types...]\nТипы: push, pull_request, comment, release, ci_status\nИспользуйте <code>all</code> для получения всех событий."
+events_header = "Фильтры событий для <code>{repo}</code>:"
+events_invalid = "Нет подходящих типов. Доступны: {valid}"
+events_updated = "✅ События для <b>#{id}</b> ({target}, <code>{repo}</code>): <code>{events}</code>"
+
+chat_usage = "Использование: /chat &lt;chat_id&gt; &lt;owner/repo&gt;\nили: /chat &lt;owner/repo&gt;"
+chat_bad_id = "Некорректный chat ID."
+chat_repo_missing = "Репозиторий <code>{repo}</code> не найден. Сначала добавьте его через /add."
+chat_success = "✅ Привязка <b>#{id}</b>: чат <code>{chat_id}</code> подписан на <code>{repo}</code>"
+
+discord_usage = "Использование: /discord &lt;owner/repo&gt; &lt;webhook_url&gt; [events...]\nБез указания событий отправляется только <code>push</code> (голые фото, без кнопок)."
+discord_bad_url = "Некорректный Discord webhook URL. Ожидается <code>https://discord.com/api/webhooks/...</code>"
+discord_success = "✅ Discord-привязка <b>#{id}</b> (<code>{masked}</code>) для <code>{repo}</code>\nСобытия: <code>{events}</code> (только фото, без кнопок)"
+
+bindings_empty = "Привязок пока нет. Используйте /chat или /discord."
+bindings_title = "<b>Активные привязки доставки</b>"
+unbind_usage = "Использование: /unbind &lt;#id&gt;"
+unbind_success = "🗑 Привязка <b>#{id}</b> ({target}) удалена из <code>{repo}</code>."
+
+status_title = "<b>Статус Repositorio</b>"
+status_language = "<b>Язык:</b> {label} (<code>{code}</code>)"
+status_empty = "Репозитории не настроены."
+status_repos = "<b>Репозитории:</b> {count}"
+status_repo_line = "  {icon} <code>{repo}</code> ({platform}) — привязок: {subs}"
+status_subs_total = "<b>Всего привязок:</b> {count} (Telegram: {tg}, Discord: {dc} | Групп: {groups})"
+
+settings_title = "<b>Настройки Repositorio</b>\n\nЯзык: {label} (<code>{code}</code>)\nРепозиториев: <b>{repos}</b> | Привязок: <b>{subs}</b>\n\nВыберите язык, группы или привязки:"
+lang_unknown = "Неизвестный язык <code>{code}</code>. Доступны: {available}"
+lang_updated = "✅ Язык переключён на {label} (<code>{code}</code>)"
+
+users_usage = "Использование: /users &lt;#id | [chat_id] owner/repo&gt; [правила...]\nПримеры: <code>rislaed</code>, <code>*, !dependabot[bot]</code>, <code>clear</code>"
+users_header = "Фильтры пользователей для <code>{repo}</code>:"
+users_updated = "✅ Пользователи для <b>#{id}</b> ({target}, <code>{repo}</code>): <code>{pattern}</code>"
+
+cfg_btn_repos = "📦 Репозитории и привязки ({count}/{subs})"
+cfg_btn_groups = "👥 Привязанные группы ({count})"
+cfg_btn_back = "« Назад"
+cfg_btn_bind_here = "➕ Привязать этот чат"
+cfg_btn_link_group_repo = "🔗 Связать группу"
+cfg_btn_new_group_code = "➕ Код @bot HASH для группы"
+cfg_btn_unlink_group = "🗑 Отвязать группу"
+cfg_btn_branches = "🌿 Ветки{badge}"
+cfg_btn_users = "👤 Пользователи{badge}"
+cfg_btn_unbind = "🗑 Отвязать"
+cfg_btn_del_yes = "✅ Да, отвязать"
+cfg_btn_open_binding = "⚙️ Настроить #{id}"
+cfg_repos_title = "<b>Репозитории и привязки</b>"
+cfg_repo_header = "<b>{repo}</b> ({platform} · {webhook})"
+cfg_discord_hint = "Добавить Discord (только фото): <code>/discord {repo} &lt;webhook_url&gt;</code>"
+cfg_groups_title = "<b>Привязанные Telegram-группы</b>\nСгенерируйте код и отправьте <code>@bot HASH</code> в нужную группу:"
+cfg_groups_empty = "Групп пока нет."
+cfg_group_detail_header = "<b>Группа: {title}</b> (<code>{chat_id}</code>)"
+cfg_group_no_repos = "К этой группе ещё не привязано ни одного репозитория."
+cfg_group_unlinked = "🗑 Группа удалена из списка ЛС."
+cfg_sub_detail = "<b>Привязка #{id}</b> · <code>{repo}</code>\nЦель: {target} (<code>{transport}</code>)\nСобытия: <code>{events}</code>\nВетки: <code>{branch}</code>\nПользователи: <code>{users}</code>"
+cfg_missing_item = "Репозиторий или привязка уже удалены."
+cfg_bound_here = "✅ Чат привязан как #{id}"
+cfg_ev_empty = "Оставьте хотя бы одно событие или выберите all."
+cfg_del_confirm = "Удалить привязку <b>#{id}</b> ({target}) из <code>{repo}</code>?"
+cfg_unbound = "🗑 Привязка #{id} удалена."
+
+link_code_created = "🔑 Отправьте это сообщение в целевую Telegram-группу (действует 15 мин):\n<code>@{bot} {token}</code>"
+link_code_invalid = "❌ Неверный или просроченный код привязки."
+link_group_success = "✅ Группа <b>{title}</b> связана! Настройки доступны прямо здесь через /settings и в ЛС бота."
+link_group_success_repo = "✅ Группа <b>{title}</b> связана и подписана на <code>{repo}</code>!"
+
+filter_all_default = "* (все по умолчанию)"
+filter_mode_all = "  <i>Разрешены все (пока нет правил)</i>"
+filter_mode_all_badge = "По умолчанию: все"
+filter_mode_whitelist = "Включён вайтлист ({count} правил(а))"
+filter_branches_title = "<b>🌿 Фильтр веток</b> · #{id} (<code>{repo}</code>)\nРежим: <b>{mode}</b>\nПравила:\n{rules}"
+filter_branches_tip = "<i>Добавление любого правила включает вайтлист. Префикс <code>!</code> — блеклист (напр. сначала <code>*</code>, затем <code>!wip/*</code> или <code>!/^tmp-/</code>).</i>"
+filter_users_title = "<b>👤 Фильтр пользователей</b> · #{id} (<code>{repo}</code>)\nРежим: <b>{mode}</b>\nПравила:\n{rules}"
+filter_users_tip = "<i>Фильтрация по логину GitHub/GitLab. Для блеклиста ботов добавьте <code>*</code> и <code>!dependabot[bot]</code>.</i>"
+filter_btn_add_rule = "✏️ Regex / !Правило"
+filter_btn_reset = "↺ Сброс (все)"
+filter_no_api_choices = "Не удалось получить список через API; введите правила вручную."
+filter_prompt_branch = "Отправьте правила веток для <code>{repo}</code> (через пробел или запятую), например:\n<code>main release/*</code> или <code>/^feat-\\d+/ !feat-0</code>\nДля отмены — /cancel."
+filter_prompt_user = "Отправьте логины или правила для <code>{repo}</code>, например:\n<code>rislaed !dependabot[bot]</code> или <code>/^dev-/</code>\nДля отмены — /cancel."
+filter_input_cancelled = "Ввод отменён."
+filter_rule_invalid = "❌ Некорректное правило <code>{rule}</code>: <code>{error}</code>"
+
+grp_settings_title = "<b>Настройки группы · {title}</b>\nУправление репозиториями в этом чате:"
+grp_no_repos = "К этой группе ещё не привязан ни один репозиторий."
+grp_repo_summary = "события: <code>{events}</code> | ветки: <code>{branches}</code> | юзеры: <code>{users}</code>"
+grp_choose_repo = "Привязано несколько репозиториев. Укажите нужный: {repos}"
+grp_branches_status = "🌿 Ветки для <code>{repo}</code>: <code>{rules}</code>"
+grp_branches_updated = "✅ Фильтр веток для <code>{repo}</code> обновлён: <code>{rules}</code>"
+grp_users_status = "👤 Пользователи для <code>{repo}</code>: <code>{rules}</code>"
+grp_users_updated = "✅ Фильтр пользователей для <code>{repo}</code> обновлён: <code>{rules}</code>"
+grp_events_status = "⚡ События для <code>{repo}</code>: <code>{events}</code>"
+grp_events_updated = "✅ События для <code>{repo}</code> обновлены: <code>{events}</code>"
+grp_btn_open_settings = "⚙️ Настройки группы"
+
+cfg_btn_bindings_multi = "☑️ Мульти-настройка"
+cfg_btn_add_remote = "➕ Добавить из аккаунта"
+bindings_multi_title = "<b>☑️ Выбор привязок</b> ({selected}/{total}):"
+
+browser_pick_owner = "Авторы / организации: <b>{owners}</b> (репозиториев: <b>{repos}</b>)"
+browser_owner_repos = "Автор <b>{owner}</b> · <b>{count}</b> реп.:"
+browser_multi_hint = "☑️ Выбрано репозиториев: <b>{count}</b>"
+browser_btn_multi_on = "☑️ Выбрать несколько"
+browser_btn_multi_off = "✖ Выйти из выбора"
+browser_btn_all_here = "☑️ Все здесь"
+browser_btn_configure = "⚙️ Настроить ({count})"
+browser_btn_clear_sel = "✖ Сбросить"
+
+add_remote_title = "<b>➕ Добавление репозиториев из аккаунта</b>"
+add_remote_empty = "Не удалось получить репозитории по токенам. Проверьте REPOSITORIO_GITHUB_TOKEN / REPOSITORIO_GITLAB_TOKEN или укажите вручную: /add &lt;github|gitlab&gt; &lt;owner/repo&gt;."
+add_remote_btn_batch = "➕ Подключить выбранные ({count})"
+add_remote_one_ok = "✅ Подключён {name} (webhook #{id})"
+add_remote_batch_done = "✅ Подключено: {added} (ошибок: {failed})"
+
+batch_title = "<b>⚙️ Мульти-настройка</b> · <b>{count}</b> привязок"
+batch_more_preview = "<i>... и ещё {count}</i>"
+batch_filter_cycle = "🎯 Транспорт: {mode}"
+batch_filter_all = "все"
+batch_btn_repo_all = "⚡ Настроить все ({count})"
+batch_btn_unbind = "🗑 Отвязать все ({count})"
+batch_branches_header = "<b>🌿 Ветки (мульти)</b> · {count} привязок\n{preview}"
+batch_users_header = "<b>👤 Пользователи (мульти)</b> · {count} привязок\n{preview}"
+batch_rule_removed = "Правило '{rule}' удалено из {count} привязок"
+batch_del_confirm = "Удалить все <b>{count}</b> выбранных привязок?"
+batch_unbound = "🗑 Удалено привязок: {count}."
+batch_expired = "Выборка устарела; выберите элементы заново."
+batch_empty = "Не выбрано ни одной привязки."
+batch_no_bindings_in_repos = "У выбранных репозиториев ещё нет привязок."

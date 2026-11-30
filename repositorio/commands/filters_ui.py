@@ -1,0 +1,1299 @@
+"""Shared single & batch binding/filter keyboard UI for DM (`cfg:`) and Group (`grpcfg:`)."""
+
+from __future__ import annotations
+import asyncio
+from collections import OrderedDict
+from dataclasses import dataclass
+from html import escape
+import json
+
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.filters import BaseFilter
+from aiogram.types import (
+	CallbackQuery,
+	ForceReply,
+	InlineKeyboardButton,
+	InlineKeyboardMarkup,
+	Message,
+)
+
+from ..database import Database, Repository, Subscription
+from ..filters import (
+	parse_filter_rules,
+	serialize_filter_rules,
+	split_rule_tokens,
+	validate_filter_rule,
+)
+from ..i18n import Translator, get_translator
+from ..platforms import get_platform
+from ..transports import VALID_EVENTS, mask_subscription_target
+
+_CHOICE_CACHE_MAX = 512
+_PAGE_SIZE = 8
+BATCH_PREVIEW_LIMIT = 3
+
+# Repo-level live API cache: (repo_id, "branch"|"user") -> choices
+_repo_choice_cache: OrderedDict[tuple[int, str], list[str]] = OrderedDict()
+# Merged batch choices cache: (chat_id, user_id, prefix, kind) -> choices
+_batch_choice_cache: dict[tuple[int, int, str, str], list[str]] = {}
+# Distinct removable rules snapshot for batch deletion by index
+_batch_rule_cache: dict[tuple[int, int, str, str], list[str]] = {}
+
+
+@dataclass(slots=True)
+class BatchSession:
+	sub_ids: list[int]
+	back_cb: str
+	transport_filter: str | None = None  # None | "telegram" | "discord"
+
+
+@dataclass(slots=True)
+class PendingRuleInput:
+	sub_id: int  # 0 when editing a batch session
+	kind: str  # "branch" | "user"
+	prefix: str  # "cfg" | "grpcfg"
+	back_cb: str
+
+
+_batch_sessions: dict[tuple[int, int, str], BatchSession] = {}
+_pending_inputs: dict[tuple[int, int], PendingRuleInput] = {}
+
+
+class HasPendingRuleInput(BaseFilter):
+	"""Matches text messages replying to an active filter-rule prompt from the same user."""
+
+	def __init__(self, prefix: str | None = None):
+		self._prefix = prefix
+
+	async def __call__(self, message: Message) -> bool:
+		user = message.from_user
+		if user is None or not message.text:
+			return False
+		pending = _pending_inputs.get((message.chat.id, user.id))
+		if pending is None:
+			return False
+		if self._prefix is not None and pending.prefix != self._prefix:
+			return False
+		return True
+
+
+def clear_ui_state() -> None:
+	"""Clear in-memory caches, batch sessions, and pending prompts (primarily for tests)."""
+	_repo_choice_cache.clear()
+	_batch_choice_cache.clear()
+	_batch_rule_cache.clear()
+	_batch_sessions.clear()
+	_pending_inputs.clear()
+
+
+def set_batch_session(
+	chat_id: int,
+	user_id: int,
+	prefix: str,
+	sub_ids: list[int],
+	back_cb: str,
+	transport_filter: str | None = None,
+) -> BatchSession:
+	session = BatchSession(
+		sub_ids=list(dict.fromkeys(sub_ids)),
+		back_cb=back_cb,
+		transport_filter=transport_filter,
+	)
+	_batch_sessions[(chat_id, user_id, prefix)] = session
+	return session
+
+
+def get_batch_session(chat_id: int, user_id: int, prefix: str) -> BatchSession | None:
+	return _batch_sessions.get((chat_id, user_id, prefix))
+
+
+def clear_batch_session(chat_id: int, user_id: int, prefix: str) -> None:
+	_batch_sessions.pop((chat_id, user_id, prefix), None)
+
+
+def _cache_repo_choices(repo_id: int, kind: str, items: list[str]) -> list[str]:
+	key = (repo_id, kind)
+	if key in _repo_choice_cache:
+		_repo_choice_cache.move_to_end(key)
+	_repo_choice_cache[key] = items
+	while len(_repo_choice_cache) > _CHOICE_CACHE_MAX:
+		_repo_choice_cache.popitem(last=False)
+	return items
+
+
+async def _get_choices(repo: Repository, kind: str, *, refresh: bool = False) -> list[str]:
+	key = (repo.id, kind)
+	if not refresh and key in _repo_choice_cache:
+		_repo_choice_cache.move_to_end(key)
+		return _repo_choice_cache[key]
+	adapter = get_platform(repo.platform)
+	if adapter is None:
+		return []
+	try:
+		items = await (adapter.fetch_branches(repo.full_name) if kind == "branch" else adapter.fetch_users(repo.full_name))
+	except Exception:
+		items = []
+	return _cache_repo_choices(repo.id, kind, items)
+
+
+async def _get_batch_choices(
+	pairs: list[tuple[Repository, Subscription]],
+	kind: str,
+	cache_key: tuple[int, int, str, str],
+	*,
+	refresh: bool = False,
+) -> list[str]:
+	if not refresh and cache_key in _batch_choice_cache:
+		return _batch_choice_cache[cache_key]
+
+	unique_repos: list[Repository] = []
+	seen_ids: set[int] = set()
+	for repo, _ in pairs:
+		if repo.id not in seen_ids:
+			seen_ids.add(repo.id)
+			unique_repos.append(repo)
+
+	sem = asyncio.Semaphore(6)
+
+	async def _fetch_one(r: Repository) -> list[str]:
+		async with sem:
+			return await _get_choices(r, kind, refresh=refresh)
+
+	# Cap concurrent remote fetches at first 15 unique repos for speed
+	results = await asyncio.gather(*(_fetch_one(r) for r in unique_repos[:15]))
+	merged: list[str] = []
+	seen_items: set[str] = set()
+	for items in results:
+		for item in items:
+			norm = item.lower() if kind == "user" else item
+			if norm not in seen_items:
+				seen_items.add(norm)
+				merged.append(item)
+
+	if kind == "branch":
+		priority = {"main": 0, "master": 1, "develop": 2, "dev": 3}
+		merged.sort(key=lambda n: (priority.get(n, 10), n.lower()))
+
+	_batch_choice_cache[cache_key] = merged
+	return merged
+
+
+def format_events_summary(events_raw: str) -> str:
+	"""Format stored event filter value for compact UI/text display."""
+	if events_raw == "all":
+		return "all"
+	try:
+		items = json.loads(events_raw)
+		if isinstance(items, list):
+			return ", ".join(str(item) for item in items)
+	except (json.JSONDecodeError, TypeError):
+		pass
+	return events_raw
+
+
+def format_rules_summary(raw_filter: str, default_label: str = "* (all)") -> str:
+	rules = parse_filter_rules(raw_filter)
+	if not rules:
+		return default_label
+	return ", ".join(rules)
+
+
+def _norm_user_rule(rule: str) -> str:
+	if rule.startswith("!"):
+		return "!" + rule[1:].lstrip("@")
+	return rule.lstrip("@")
+
+
+def _parse_event_set(events_raw: str) -> set[str] | None:
+	if events_raw == "all":
+		return None
+	try:
+		items = json.loads(events_raw)
+		if isinstance(items, list):
+			return {str(x) for x in items}
+	except (json.JSONDecodeError, TypeError):
+		pass
+	return None
+
+
+def compute_toggled_events(current_events: str, toggled: str) -> tuple[str | None, str]:
+	"""Compute updated event filter string when toggling an event button in single UI."""
+	if toggled == "all":
+		return "all", ""
+	if toggled not in VALID_EVENTS:
+		return None, "invalid"
+
+	active = _parse_event_set(current_events)
+	if active is None:
+		return json.dumps([toggled]), ""
+
+	if toggled in active:
+		remaining = [ev for ev in VALID_EVENTS if ev in active and ev != toggled]
+		if not remaining:
+			return None, "empty"
+		return json.dumps(remaining), ""
+
+	updated = [ev for ev in VALID_EVENTS if ev in active or ev == toggled]
+	return json.dumps(updated), ""
+
+
+def compute_batch_event_updates(
+	subs: list[Subscription],
+	toggled: str,
+) -> tuple[list[tuple[int, str]] | None, str]:
+	"""Compute `(sub_id, new_events)` pairs for toggling *toggled* across multiple bindings."""
+	if toggled == "all":
+		updates = [(sub.id, "all") for sub in subs if sub.events != "all"]
+		return updates, ""
+	if toggled not in VALID_EVENTS:
+		return None, "invalid"
+
+	def _has_event(sub: Subscription) -> bool:
+		active = _parse_event_set(sub.events)
+		return active is None or toggled in active
+
+	all_have = all(_has_event(sub) for sub in subs)
+	updates: list[tuple[int, str]] = []
+
+	if all_have:
+		would_empty_all = True
+		for sub in subs:
+			active = _parse_event_set(sub.events)
+			if active is None:
+				remaining = [ev for ev in VALID_EVENTS if ev != toggled]
+			else:
+				remaining = [ev for ev in VALID_EVENTS if ev in active and ev != toggled]
+			if remaining:
+				would_empty_all = False
+				new_val = json.dumps(remaining)
+				if new_val != sub.events:
+					updates.append((sub.id, new_val))
+		if would_empty_all:
+			return None, "empty"
+		return updates, ""
+
+	for sub in subs:
+		active = _parse_event_set(sub.events)
+		if active is None or toggled in active:
+			continue
+		updated = [ev for ev in VALID_EVENTS if ev in active or ev == toggled]
+		updates.append((sub.id, json.dumps(updated)))
+	return updates, ""
+
+
+def validate_and_serialize_cli_rules(tokens: list[str]) -> tuple[str | None, str | None]:
+	"""Validate rule tokens from CLI commands; returns ``(serialized_or_None, error_msg)``."""
+	if not tokens:
+		return None, "Empty rules"
+	if len(tokens) == 1 and tokens[0].lower() in ("*", "all", "clear", "reset"):
+		return "*", None
+
+	cleaned: list[str] = []
+	for token in tokens:
+		rule = token.strip()
+		if not rule:
+			continue
+		err = validate_filter_rule(rule)
+		if err is not None:
+			return None, f"{rule}: {err}"
+		if rule not in cleaned:
+			cleaned.append(rule)
+
+	if not cleaned:
+		return "*", None
+	return serialize_filter_rules(cleaned), None
+
+
+async def safe_edit_message(message: Message, text: str, reply_markup: InlineKeyboardMarkup) -> None:
+	try:
+		await message.edit_text(text, reply_markup=reply_markup)
+	except TelegramBadRequest as exc:
+		if "message is not modified" not in str(exc).lower():
+			raise
+
+
+def collect_distinct_rules_with_counts(
+	subs: list[Subscription],
+	kind: str,
+) -> list[tuple[str, int]]:
+	"""Collect ALL unique existing rules across every selected binding alongside occurrence counts."""
+	counts: OrderedDict[str, int] = OrderedDict()
+	for sub in subs:
+		raw = sub.branch_filter if kind == "branch" else sub.user_filter
+		seen_in_sub: set[str] = set()
+		for rule in parse_filter_rules(raw):
+			if rule in seen_in_sub:
+				continue
+			seen_in_sub.add(rule)
+			counts[rule] = counts.get(rule, 0) + 1
+	return list(counts.items())
+
+
+def build_binding_detail_view(
+	repo: Repository,
+	sub: Subscription,
+	tr: Translator,
+	*,
+	prefix: str = "cfg",
+	back_cb: str | None = None,
+	allow_delete: bool = True,
+	target_display: str | None = None,
+) -> tuple[str, InlineKeyboardMarkup]:
+	"""Render event toggles plus Branches & Users filter entry buttons for one binding."""
+	masked = target_display or mask_subscription_target(sub)
+	ev_summary = format_events_summary(sub.events)
+	branch_rules = parse_filter_rules(sub.branch_filter)
+	user_rules = parse_filter_rules(sub.user_filter)
+	branch_summary = format_rules_summary(sub.branch_filter, tr.t("bot.filter_all_default"))
+	user_summary = format_rules_summary(sub.user_filter, tr.t("bot.filter_all_default"))
+
+	text = tr.t(
+		"bot.cfg_sub_detail",
+		id=sub.id,
+		repo=escape(repo.full_name),
+		target=escape(masked),
+		transport=sub.transport,
+		events=escape(ev_summary),
+		branch=escape(branch_summary),
+		users=escape(user_summary),
+	)
+
+	active = _parse_event_set(sub.events)
+	is_all = active is None
+
+	row1 = [
+		InlineKeyboardButton(
+			text=("✅ " if is_all else "") + "all",
+			callback_data=f"{prefix}:ev:{sub.id}:all",
+		),
+	] + [
+		InlineKeyboardButton(
+			text=("✅ " if (active is not None and ev in active) else "") + ev,
+			callback_data=f"{prefix}:ev:{sub.id}:{ev}",
+		)
+		for ev in VALID_EVENTS[:2]
+	]
+
+	row2 = [
+		InlineKeyboardButton(
+			text=("✅ " if (active is not None and ev in active) else "") + ev,
+			callback_data=f"{prefix}:ev:{sub.id}:{ev}",
+		)
+		for ev in VALID_EVENTS[2:]
+	]
+
+	br_badge = f" ({len(branch_rules)})" if branch_rules else ""
+	ur_badge = f" ({len(user_rules)})" if user_rules else ""
+	row_filters = [
+		InlineKeyboardButton(
+			text=tr.t("bot.cfg_btn_branches", badge=br_badge),
+			callback_data=f"{prefix}:brs:{sub.id}:0",
+		),
+		InlineKeyboardButton(
+			text=tr.t("bot.cfg_btn_users", badge=ur_badge),
+			callback_data=f"{prefix}:usrs:{sub.id}:0",
+		),
+	]
+
+	resolved_back = back_cb or (f"{prefix}:repo:{repo.id}" if prefix == "cfg" else f"{prefix}:home")
+	row_footer = []
+	if allow_delete:
+		row_footer.append(
+			InlineKeyboardButton(text=tr.t("bot.cfg_btn_unbind"), callback_data=f"{prefix}:delask:{sub.id}")
+		)
+	row_footer.append(InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data=resolved_back))
+
+	return text, InlineKeyboardMarkup(inline_keyboard=[row1, row2, row_filters, row_footer])
+
+
+def build_batch_detail_view(
+	pairs: list[tuple[Repository, Subscription]],
+	tr: Translator,
+	*,
+	prefix: str,
+	back_cb: str,
+	allow_delete: bool = True,
+	transport_filter: str | None = None,
+) -> tuple[str, InlineKeyboardMarkup]:
+	"""Render multi-binding batch editor previewing only the first 2-3 bindings."""
+	subs = [sub for _, sub in pairs]
+	lines = [tr.t("bot.batch_title", count=len(pairs)), ""]
+
+	preview_pairs = pairs[:BATCH_PREVIEW_LIMIT]
+	for repo, sub in preview_pairs:
+		masked = mask_subscription_target(sub)
+		ev_s = format_events_summary(sub.events)
+		br_s = format_rules_summary(sub.branch_filter, tr.t("bot.filter_all_default"))
+		ur_s = format_rules_summary(sub.user_filter, tr.t("bot.filter_all_default"))
+		lines.append(
+			f"• <b>#{sub.id}</b> <code>{escape(repo.full_name)}</code> ({escape(masked)})\n"
+			f"  <code>{escape(ev_s)}</code> | 🌿 <code>{escape(br_s)}</code> | 👤 <code>{escape(ur_s)}</code>"
+		)
+
+	remaining = len(pairs) - len(preview_pairs)
+	if remaining > 0:
+		lines.append(tr.t("bot.batch_more_preview", count=remaining))
+
+	# Event 3-state badges
+	all_count = sum(1 for sub in subs if sub.events == "all")
+	all_badge = "✅ " if all_count == len(subs) else ("◐ " if all_count > 0 else "")
+	row1 = [InlineKeyboardButton(text=f"{all_badge}all", callback_data=f"{prefix}:m:ev:all")]
+
+	def _ev_btn(ev: str) -> InlineKeyboardButton:
+		cnt = sum(1 for sub in subs if (s := _parse_event_set(sub.events)) is None or ev in s)
+		badge = "✅ " if cnt == len(subs) else ("◐ " if cnt > 0 else "")
+		return InlineKeyboardButton(text=f"{badge}{ev}", callback_data=f"{prefix}:m:ev:{ev}")
+
+	row1.extend(_ev_btn(ev) for ev in VALID_EVENTS[:2])
+	row2 = [_ev_btn(ev) for ev in VALID_EVENTS[2:]]
+
+	br_distinct = collect_distinct_rules_with_counts(subs, "branch")
+	ur_distinct = collect_distinct_rules_with_counts(subs, "user")
+	br_badge = f" ({len(br_distinct)})" if br_distinct else ""
+	ur_badge = f" ({len(ur_distinct)})" if ur_distinct else ""
+	row_filters = [
+		InlineKeyboardButton(
+			text=tr.t("bot.cfg_btn_branches", badge=br_badge),
+			callback_data=f"{prefix}:m:brs:0",
+		),
+		InlineKeyboardButton(
+			text=tr.t("bot.cfg_btn_users", badge=ur_badge),
+			callback_data=f"{prefix}:m:usrs:0",
+		),
+	]
+
+	rows = [row1, row2, row_filters]
+	if prefix == "cfg":
+		flt_label = tr.t(
+			"bot.batch_filter_cycle",
+			mode=transport_filter or tr.t("bot.batch_filter_all"),
+		)
+		rows.append([InlineKeyboardButton(text=flt_label, callback_data=f"{prefix}:m:flt")])
+
+	row_footer = []
+	if allow_delete:
+		row_footer.append(
+			InlineKeyboardButton(
+				text=tr.t("bot.batch_btn_unbind", count=len(pairs)),
+				callback_data=f"{prefix}:m:delask",
+			)
+		)
+	row_footer.append(InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data=back_cb))
+	rows.append(row_footer)
+	return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_rule_picker_view(
+	repo: Repository,
+	sub: Subscription,
+	choices: list[str],
+	page: int,
+	kind: str,
+	tr: Translator,
+	*,
+	prefix: str = "cfg",
+) -> tuple[str, InlineKeyboardMarkup]:
+	"""Render ordered whitelist/blacklist + live API choice keyboard for a single binding."""
+	raw_value = sub.branch_filter if kind == "branch" else sub.user_filter
+	rules = parse_filter_rules(raw_value)
+	total_pages = max(1, (len(choices) + _PAGE_SIZE - 1) // _PAGE_SIZE)
+	page = max(0, min(page, total_pages - 1))
+	start = page * _PAGE_SIZE
+	page_items = choices[start : start + _PAGE_SIZE]
+
+	rules_display = (
+		"\n".join(f"  {i + 1}. <code>{escape(rule)}</code>" for i, rule in enumerate(rules))
+		if rules
+		else tr.t("bot.filter_mode_all")
+	)
+	mode_label = (
+		tr.t("bot.filter_mode_whitelist", count=len(rules))
+		if rules
+		else tr.t("bot.filter_mode_all_badge")
+	)
+	no_choices_hint = "" if choices else f"\n<i>{tr.t('bot.filter_no_api_choices')}</i>"
+
+	title_key = "bot.filter_branches_title" if kind == "branch" else "bot.filter_users_title"
+	tip_key = "bot.filter_branches_tip" if kind == "branch" else "bot.filter_users_tip"
+	text = tr.t(
+		title_key,
+		id=sub.id,
+		repo=escape(repo.full_name),
+		mode=mode_label,
+		rules=rules_display,
+	) + f"\n\n{tr.t(tip_key)}{no_choices_hint}"
+
+	open_act = "brs" if kind == "branch" else "usrs"
+	star_act = "bstar" if kind == "branch" else "ustar"
+	clr_act = "bclr" if kind == "branch" else "uclr"
+	in_act = "bin" if kind == "branch" else "uin"
+	tog_act = "btog" if kind == "branch" else "utog"
+	del_act = "bdel" if kind == "branch" else "udel"
+
+	rows: list[list[InlineKeyboardButton]] = [
+		[
+			InlineKeyboardButton(text="*", callback_data=f"{prefix}:{star_act}:{sub.id}:{page}"),
+			InlineKeyboardButton(
+				text=tr.t("bot.filter_btn_add_rule"),
+				callback_data=f"{prefix}:{in_act}:{sub.id}",
+			),
+			InlineKeyboardButton(
+				text=tr.t("bot.filter_btn_reset"),
+				callback_data=f"{prefix}:{clr_act}:{sub.id}:{page}",
+			),
+		]
+	]
+
+	visible_set = {item.lower() for item in page_items} if kind == "user" else set(page_items)
+	rule_pills: list[InlineKeyboardButton] = []
+	for idx, rule in enumerate(rules):
+		cmp_key = _norm_user_rule(rule).lower() if kind == "user" else rule
+		if not rule.startswith("!") and cmp_key in visible_set:
+			continue
+		label = rule if len(rule) <= 22 else f"{rule[:19]}..."
+		rule_pills.append(
+			InlineKeyboardButton(
+				text=f"✖ {label}",
+				callback_data=f"{prefix}:{del_act}:{sub.id}:{idx}:{page}",
+			)
+		)
+	for i in range(0, len(rule_pills), 2):
+		rows.append(rule_pills[i : i + 2])
+
+	rule_cmp = [_norm_user_rule(r).lower() for r in rules] if kind == "user" else rules
+	choice_buttons: list[InlineKeyboardButton] = []
+	for offset, item in enumerate(page_items):
+		global_idx = start + offset
+		key = item.lower() if kind == "user" else item
+		if key in rule_cmp:
+			badge = "✅ "
+		elif f"!{key}" in rule_cmp:
+			badge = "🚫 "
+		else:
+			badge = ""
+		display = item if len(item) <= 24 else f"{item[:21]}..."
+		choice_buttons.append(
+			InlineKeyboardButton(
+				text=f"{badge}{display}",
+				callback_data=f"{prefix}:{tog_act}:{sub.id}:{global_idx}:{page}",
+			)
+		)
+	for i in range(0, len(choice_buttons), 2):
+		rows.append(choice_buttons[i : i + 2])
+
+	if total_pages > 1:
+		nav: list[InlineKeyboardButton] = []
+		if page > 0:
+			nav.append(InlineKeyboardButton(text="«", callback_data=f"{prefix}:{open_act}:{sub.id}:{page - 1}"))
+		nav.append(InlineKeyboardButton(text=f"{page + 1}/{total_pages}", callback_data=f"{prefix}:{open_act}:{sub.id}:{page}"))
+		if page + 1 < total_pages:
+			nav.append(InlineKeyboardButton(text="»", callback_data=f"{prefix}:{open_act}:{sub.id}:{page + 1}"))
+		rows.append(nav)
+
+	rows.append([
+		InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data=f"{prefix}:sub:{sub.id}")
+	])
+	return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_batch_rule_picker_view(
+	pairs: list[tuple[Repository, Subscription]],
+	choices: list[str],
+	page: int,
+	kind: str,
+	tr: Translator,
+	*,
+	prefix: str,
+	rule_cache_key: tuple[int, int, str, str],
+) -> tuple[str, InlineKeyboardMarkup]:
+	"""Render multi-binding branch/user picker: preview first 2-3, ALL removal variants in keyboard."""
+	subs = [sub for _, sub in pairs]
+	distinct_rules = collect_distinct_rules_with_counts(subs, kind)
+	_batch_rule_cache[rule_cache_key] = [rule for rule, _ in distinct_rules]
+
+	# Preview settings ONLY for the first 2-3 items in text
+	preview_lines = []
+	for repo, sub in pairs[:BATCH_PREVIEW_LIMIT]:
+		raw = sub.branch_filter if kind == "branch" else sub.user_filter
+		preview_lines.append(
+			f"• <code>{escape(repo.full_name)}</code> (#{sub.id}): "
+			f"<code>{escape(format_rules_summary(raw, tr.t('bot.filter_all_default')))}</code>"
+		)
+	remaining = len(pairs) - len(preview_lines)
+	if remaining > 0:
+		preview_lines.append(tr.t("bot.batch_more_preview", count=remaining))
+
+	header_key = "bot.batch_branches_header" if kind == "branch" else "bot.batch_users_header"
+	tip_key = "bot.filter_branches_tip" if kind == "branch" else "bot.filter_users_tip"
+	text = (
+		tr.t(header_key, count=len(pairs), preview="\n".join(preview_lines))
+		+ f"\n\n{tr.t(tip_key)}"
+	)
+
+	open_act = "brs" if kind == "branch" else "usrs"
+	star_act = "bstar" if kind == "branch" else "ustar"
+	clr_act = "bclr" if kind == "branch" else "uclr"
+	in_act = "bin" if kind == "branch" else "uin"
+	tog_act = "btog" if kind == "branch" else "utog"
+	del_act = "bdel" if kind == "branch" else "udel"
+
+	rows: list[list[InlineKeyboardButton]] = [
+		[
+			InlineKeyboardButton(text="*", callback_data=f"{prefix}:m:{star_act}:{page}"),
+			InlineKeyboardButton(
+				text=tr.t("bot.filter_btn_add_rule"),
+				callback_data=f"{prefix}:m:{in_act}",
+			),
+			InlineKeyboardButton(
+				text=tr.t("bot.filter_btn_reset"),
+				callback_data=f"{prefix}:m:{clr_act}:{page}",
+			),
+		]
+	]
+
+	# ALL unique rules across ALL selected bindings are shown as removal pills in the keyboard
+	total = len(subs)
+	rule_pills: list[InlineKeyboardButton] = []
+	for r_idx, (rule, count) in enumerate(distinct_rules):
+		short = rule if len(rule) <= 18 else f"{rule[:15]}..."
+		suffix = f" ({count}/{total})" if count < total else ""
+		rule_pills.append(
+			InlineKeyboardButton(
+				text=f"✖ {short}{suffix}",
+				callback_data=f"{prefix}:m:{del_act}:{r_idx}:{page}",
+			)
+		)
+	for i in range(0, len(rule_pills), 2):
+		rows.append(rule_pills[i : i + 2])
+
+	total_pages = max(1, (len(choices) + _PAGE_SIZE - 1) // _PAGE_SIZE)
+	page = max(0, min(page, total_pages - 1))
+	start = page * _PAGE_SIZE
+	page_items = choices[start : start + _PAGE_SIZE]
+
+	sub_rule_sets = [
+		([_norm_user_rule(r).lower() for r in parse_filter_rules(sub.user_filter)]
+		 if kind == "user"
+		 else parse_filter_rules(sub.branch_filter))
+		for sub in subs
+	]
+	choice_buttons: list[InlineKeyboardButton] = []
+	for offset, item in enumerate(page_items):
+		global_idx = start + offset
+		key = item.lower() if kind == "user" else item
+		match_cnt = sum(1 for rs in sub_rule_sets if key in rs)
+		if match_cnt == total and total > 0:
+			badge = "✅ "
+		elif match_cnt > 0:
+			badge = "◐ "
+		else:
+			badge = ""
+		display = item if len(item) <= 24 else f"{item[:21]}..."
+		choice_buttons.append(
+			InlineKeyboardButton(
+				text=f"{badge}{display}",
+				callback_data=f"{prefix}:m:{tog_act}:{global_idx}:{page}",
+			)
+		)
+	for i in range(0, len(choice_buttons), 2):
+		rows.append(choice_buttons[i : i + 2])
+
+	if total_pages > 1:
+		nav: list[InlineKeyboardButton] = []
+		if page > 0:
+			nav.append(InlineKeyboardButton(text="«", callback_data=f"{prefix}:m:{open_act}:{page - 1}"))
+		nav.append(InlineKeyboardButton(text=f"{page + 1}/{total_pages}", callback_data=f"{prefix}:m:{open_act}:{page}"))
+		if page + 1 < total_pages:
+			nav.append(InlineKeyboardButton(text="»", callback_data=f"{prefix}:m:{open_act}:{page + 1}"))
+		rows.append(nav)
+
+	rows.append([
+		InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data=f"{prefix}:m:open")
+	])
+	return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _toggle_choice_rule(rules: list[str], choice: str, *, case_insensitive: bool = False) -> list[str]:
+	if case_insensitive:
+		target_low = choice.lower()
+		neg_low = f"!{target_low}"
+		new_rules = [r for r in rules if _norm_user_rule(r).lower() not in (target_low, neg_low)]
+		if len(new_rules) == len(rules):
+			new_rules.append(choice)
+		return new_rules
+
+	new_rules = [r for r in rules if r not in (choice, f"!{choice}")]
+	if len(new_rules) == len(rules):
+		new_rules.append(choice)
+	return new_rules
+
+
+async def _update_rules(db: Database, sub: Subscription, kind: str, rules: list[str]) -> str:
+	serialized = serialize_filter_rules(rules)
+	if kind == "branch":
+		await db.update_subscription_branches_by_id(sub.id, serialized)
+		sub.branch_filter = serialized
+	else:
+		await db.update_subscription_users_by_id(sub.id, serialized)
+		sub.user_filter = serialized
+	return serialized
+
+
+async def _bulk_update_rules(
+	db: Database,
+	pairs: list[tuple[Repository, Subscription]],
+	kind: str,
+	new_lists: list[list[str]],
+) -> None:
+	updates: list[tuple[int, str]] = []
+	for (_, sub), rules in zip(pairs, new_lists):
+		serialized = serialize_filter_rules(rules)
+		if kind == "branch":
+			if sub.branch_filter != serialized:
+				updates.append((sub.id, serialized))
+				sub.branch_filter = serialized
+		else:
+			if sub.user_filter != serialized:
+				updates.append((sub.id, serialized))
+				sub.user_filter = serialized
+
+	if not updates:
+		return
+	if kind == "branch":
+		await db.bulk_update_subscription_branches(updates)
+	else:
+		await db.bulk_update_subscription_users(updates)
+
+
+async def handle_filter_callback(
+	callback: CallbackQuery,
+	db: Database,
+	tr: Translator,
+	*,
+	prefix: str,
+	expected_chat_id: int | None = None,
+) -> bool:
+	"""Handle shared single (`sub/ev/brs/...`) and batch (`m:*`) filter actions."""
+	parts = (callback.data or "").split(":")
+	if len(parts) < 3 or parts[0] != prefix:
+		return False
+
+	msg = callback.message
+	if parts[1] == "m":
+		return await _handle_batch_callback(
+			callback, db, tr, parts=parts, prefix=prefix, expected_chat_id=expected_chat_id,
+		)
+
+	action = parts[1]
+	sub_id = _safe_int(parts[2])
+
+	if action == "ev" and sub_id is not None and len(parts) >= 4:
+		pair = await _load_scoped_sub(db, sub_id, expected_chat_id)
+		if pair is None:
+			await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+			return True
+		repo, sub = pair
+		new_events, err = compute_toggled_events(sub.events, parts[3])
+		if err == "empty":
+			await callback.answer(tr.t("bot.cfg_ev_empty"), show_alert=True)
+			return True
+		if new_events is None:
+			await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+			return True
+		await db.update_subscription_events_by_id(sub.id, new_events)
+		sub.events = new_events
+		text, markup = build_binding_detail_view(repo, sub, tr, prefix=prefix)
+		if msg:
+			await safe_edit_message(msg, text, markup)
+		await callback.answer()
+		return True
+
+	if action in ("brs", "usrs") and sub_id is not None:
+		kind = "branch" if action == "brs" else "user"
+		page = _safe_int(parts[3]) if len(parts) >= 4 else 0
+		pair = await _load_scoped_sub(db, sub_id, expected_chat_id)
+		if pair is None:
+			await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+			return True
+		repo, sub = pair
+		choices = await _get_choices(repo, kind, refresh=(page == 0))
+		text, markup = build_rule_picker_view(repo, sub, choices, page or 0, kind, tr, prefix=prefix)
+		if msg:
+			await safe_edit_message(msg, text, markup)
+		await callback.answer()
+		return True
+
+	if action in ("btog", "utog") and sub_id is not None and len(parts) >= 5:
+		kind = "branch" if action == "btog" else "user"
+		idx = _safe_int(parts[3])
+		page = _safe_int(parts[4]) or 0
+		pair = await _load_scoped_sub(db, sub_id, expected_chat_id)
+		if pair is None or idx is None:
+			await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+			return True
+		repo, sub = pair
+		choices = await _get_choices(repo, kind, refresh=False)
+		if idx < 0 or idx >= len(choices):
+			choices = await _get_choices(repo, kind, refresh=True)
+		if idx < 0 or idx >= len(choices):
+			await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+			return True
+
+		raw = sub.branch_filter if kind == "branch" else sub.user_filter
+		updated = _toggle_choice_rule(parse_filter_rules(raw), choices[idx], case_insensitive=(kind == "user"))
+		await _update_rules(db, sub, kind, updated)
+		text, markup = build_rule_picker_view(repo, sub, choices, page, kind, tr, prefix=prefix)
+		if msg:
+			await safe_edit_message(msg, text, markup)
+		await callback.answer()
+		return True
+
+	if action in ("bdel", "udel") and sub_id is not None and len(parts) >= 5:
+		kind = "branch" if action == "bdel" else "user"
+		idx = _safe_int(parts[3])
+		page = _safe_int(parts[4]) or 0
+		pair = await _load_scoped_sub(db, sub_id, expected_chat_id)
+		if pair is None or idx is None:
+			await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+			return True
+		repo, sub = pair
+		raw = sub.branch_filter if kind == "branch" else sub.user_filter
+		rules = parse_filter_rules(raw)
+		if 0 <= idx < len(rules):
+			rules.pop(idx)
+			await _update_rules(db, sub, kind, rules)
+		choices = await _get_choices(repo, kind, refresh=False)
+		text, markup = build_rule_picker_view(repo, sub, choices, page, kind, tr, prefix=prefix)
+		if msg:
+			await safe_edit_message(msg, text, markup)
+		await callback.answer()
+		return True
+
+	if action in ("bstar", "ustar") and sub_id is not None:
+		kind = "branch" if action == "bstar" else "user"
+		page = _safe_int(parts[3]) if len(parts) >= 4 else 0
+		pair = await _load_scoped_sub(db, sub_id, expected_chat_id)
+		if pair is None:
+			await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+			return True
+		repo, sub = pair
+		raw = sub.branch_filter if kind == "branch" else sub.user_filter
+		rules = parse_filter_rules(raw)
+		if "*" not in rules:
+			rules.insert(0, "*")
+			await _update_rules(db, sub, kind, rules)
+		choices = await _get_choices(repo, kind, refresh=False)
+		text, markup = build_rule_picker_view(repo, sub, choices, page or 0, kind, tr, prefix=prefix)
+		if msg:
+			await safe_edit_message(msg, text, markup)
+		await callback.answer()
+		return True
+
+	if action in ("bclr", "uclr") and sub_id is not None:
+		kind = "branch" if action == "bclr" else "user"
+		page = _safe_int(parts[3]) if len(parts) >= 4 else 0
+		pair = await _load_scoped_sub(db, sub_id, expected_chat_id)
+		if pair is None:
+			await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+			return True
+		repo, sub = pair
+		await _update_rules(db, sub, kind, [])
+		choices = await _get_choices(repo, kind, refresh=False)
+		text, markup = build_rule_picker_view(repo, sub, choices, page or 0, kind, tr, prefix=prefix)
+		if msg:
+			await safe_edit_message(msg, text, markup)
+		await callback.answer()
+		return True
+
+	if action in ("bin", "uin") and sub_id is not None:
+		kind = "branch" if action == "bin" else "user"
+		pair = await _load_scoped_sub(db, sub_id, expected_chat_id)
+		if pair is None or msg is None:
+			await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+			return True
+		repo, sub = pair
+		_pending_inputs[(msg.chat.id, callback.from_user.id)] = PendingRuleInput(
+			sub_id=sub.id,
+			kind=kind,
+			prefix=prefix,
+			back_cb=f"{prefix}:{'brs' if kind == 'branch' else 'usrs'}:{sub.id}:0",
+		)
+		prompt_key = "bot.filter_prompt_branch" if kind == "branch" else "bot.filter_prompt_user"
+		await msg.answer(
+			tr.t(prompt_key, repo=escape(repo.full_name)),
+			reply_markup=ForceReply(selective=True),
+		)
+		await callback.answer()
+		return True
+
+	return False
+
+
+async def _load_batch_pairs(
+	db: Database,
+	session: BatchSession,
+	expected_chat_id: int | None,
+) -> list[tuple[Repository, Subscription]]:
+	all_pairs = await db.get_subscriptions_by_ids(session.sub_ids)
+	pairs: list[tuple[Repository, Subscription]] = []
+	for repo, sub in all_pairs:
+		if expected_chat_id is not None and (sub.transport != "telegram" or sub.chat_id != expected_chat_id):
+			continue
+		if session.transport_filter and sub.transport != session.transport_filter:
+			continue
+		pairs.append((repo, sub))
+	return pairs
+
+
+async def _handle_batch_callback(
+	callback: CallbackQuery,
+	db: Database,
+	tr: Translator,
+	*,
+	parts: list[str],
+	prefix: str,
+	expected_chat_id: int | None,
+) -> bool:
+	msg = callback.message
+	if msg is None:
+		await callback.answer()
+		return True
+
+	user_id = callback.from_user.id
+	session = get_batch_session(msg.chat.id, user_id, prefix)
+	if session is None:
+		await callback.answer(tr.t("bot.batch_expired"), show_alert=True)
+		return True
+
+	action = parts[2]
+	pairs = await _load_batch_pairs(db, session, expected_chat_id)
+	if not pairs and action != "flt":
+		await callback.answer(tr.t("bot.batch_empty"), show_alert=True)
+		return True
+
+	if action == "open":
+		text, markup = build_batch_detail_view(
+			pairs, tr, prefix=prefix, back_cb=session.back_cb, transport_filter=session.transport_filter,
+		)
+		await safe_edit_message(msg, text, markup)
+		await callback.answer()
+		return True
+
+	if action == "flt":
+		cycle = (None, "telegram", "discord")
+		next_idx = (cycle.index(session.transport_filter) + 1) % len(cycle)
+		session.transport_filter = cycle[next_idx]
+		filtered_pairs = await _load_batch_pairs(db, session, expected_chat_id)
+		if not filtered_pairs:
+			# Fall back to None if selected transport has 0 bindings among session IDs
+			session.transport_filter = None
+			filtered_pairs = await _load_batch_pairs(db, session, expected_chat_id)
+			await callback.answer(tr.t("bot.batch_empty"), show_alert=False)
+		text, markup = build_batch_detail_view(
+			filtered_pairs, tr, prefix=prefix, back_cb=session.back_cb, transport_filter=session.transport_filter,
+		)
+		await safe_edit_message(msg, text, markup)
+		await callback.answer()
+		return True
+
+	if action == "ev" and len(parts) >= 4:
+		subs = [sub for _, sub in pairs]
+		updates, err = compute_batch_event_updates(subs, parts[3])
+		if err == "empty":
+			await callback.answer(tr.t("bot.cfg_ev_empty"), show_alert=True)
+			return True
+		if updates is None:
+			await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+			return True
+		await db.bulk_update_subscription_events(updates)
+		by_id = dict(updates)
+		for _, sub in pairs:
+			if sub.id in by_id:
+				sub.events = by_id[sub.id]
+		text, markup = build_batch_detail_view(
+			pairs, tr, prefix=prefix, back_cb=session.back_cb, transport_filter=session.transport_filter,
+		)
+		await safe_edit_message(msg, text, markup)
+		await callback.answer()
+		return True
+
+	if action in ("brs", "usrs"):
+		kind = "branch" if action == "brs" else "user"
+		page = _safe_int(parts[3]) if len(parts) >= 4 else 0
+		cache_key = (msg.chat.id, user_id, prefix, kind)
+		choices = await _get_batch_choices(pairs, kind, cache_key, refresh=(page == 0))
+		text, markup = build_batch_rule_picker_view(
+			pairs, choices, page or 0, kind, tr, prefix=prefix, rule_cache_key=cache_key,
+		)
+		await safe_edit_message(msg, text, markup)
+		await callback.answer()
+		return True
+
+	if action in ("btog", "utog") and len(parts) >= 5:
+		kind = "branch" if action == "btog" else "user"
+		idx = _safe_int(parts[3])
+		page = _safe_int(parts[4]) or 0
+		cache_key = (msg.chat.id, user_id, prefix, kind)
+		choices = await _get_batch_choices(pairs, kind, cache_key, refresh=False)
+		if idx is None or idx < 0 or idx >= len(choices):
+			await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+			return True
+
+		target = choices[idx]
+		cmp_key = target.lower() if kind == "user" else target
+		sub_lists = [
+			parse_filter_rules(sub.branch_filter if kind == "branch" else sub.user_filter)
+			for _, sub in pairs
+		]
+
+		def _has(rules: list[str]) -> bool:
+			if kind == "user":
+				return any(_norm_user_rule(r).lower() == cmp_key for r in rules)
+			return target in rules
+
+		all_have = all(_has(rs) for rs in sub_lists)
+		new_lists: list[list[str]] = []
+		if all_have:
+			for rs in sub_lists:
+				if kind == "user":
+					new_lists.append([r for r in rs if _norm_user_rule(r).lower() != cmp_key])
+				else:
+					new_lists.append([r for r in rs if r != target])
+		else:
+			for rs in sub_lists:
+				if _has(rs):
+					new_lists.append(rs)
+				else:
+					new_lists.append(rs + [target])
+
+		await _bulk_update_rules(db, pairs, kind, new_lists)
+		text, markup = build_batch_rule_picker_view(
+			pairs, choices, page, kind, tr, prefix=prefix, rule_cache_key=cache_key,
+		)
+		await safe_edit_message(msg, text, markup)
+		await callback.answer()
+		return True
+
+	if action in ("bdel", "udel") and len(parts) >= 5:
+		kind = "branch" if action == "bdel" else "user"
+		r_idx = _safe_int(parts[3])
+		page = _safe_int(parts[4]) or 0
+		cache_key = (msg.chat.id, user_id, prefix, kind)
+		cached_rules = _batch_rule_cache.get(cache_key) or []
+		if r_idx is None or r_idx < 0 or r_idx >= len(cached_rules):
+			await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+			return True
+
+		target_rule = cached_rules[r_idx]
+		changed_count = 0
+		new_lists: list[list[str]] = []
+		for _, sub in pairs:
+			raw = sub.branch_filter if kind == "branch" else sub.user_filter
+			rules = parse_filter_rules(raw)
+			if target_rule in rules:
+				changed_count += 1
+				new_lists.append([r for r in rules if r != target_rule])
+			else:
+				new_lists.append(rules)
+
+		await _bulk_update_rules(db, pairs, kind, new_lists)
+		choices = await _get_batch_choices(pairs, kind, cache_key, refresh=False)
+		text, markup = build_batch_rule_picker_view(
+			pairs, choices, page, kind, tr, prefix=prefix, rule_cache_key=cache_key,
+		)
+		await safe_edit_message(msg, text, markup)
+		await callback.answer(tr.t("bot.batch_rule_removed", rule=target_rule, count=changed_count))
+		return True
+
+	if action in ("bstar", "ustar"):
+		kind = "branch" if action == "bstar" else "user"
+		page = _safe_int(parts[3]) if len(parts) >= 4 else 0
+		new_lists = []
+		for _, sub in pairs:
+			rules = parse_filter_rules(sub.branch_filter if kind == "branch" else sub.user_filter)
+			new_lists.append(rules if "*" in rules else ["*"] + rules)
+		await _bulk_update_rules(db, pairs, kind, new_lists)
+		cache_key = (msg.chat.id, user_id, prefix, kind)
+		choices = await _get_batch_choices(pairs, kind, cache_key, refresh=False)
+		text, markup = build_batch_rule_picker_view(
+			pairs, choices, page or 0, kind, tr, prefix=prefix, rule_cache_key=cache_key,
+		)
+		await safe_edit_message(msg, text, markup)
+		await callback.answer()
+		return True
+
+	if action in ("bclr", "uclr"):
+		kind = "branch" if action == "bclr" else "user"
+		page = _safe_int(parts[3]) if len(parts) >= 4 else 0
+		await _bulk_update_rules(db, pairs, kind, [[] for _ in pairs])
+		cache_key = (msg.chat.id, user_id, prefix, kind)
+		choices = await _get_batch_choices(pairs, kind, cache_key, refresh=False)
+		text, markup = build_batch_rule_picker_view(
+			pairs, choices, page or 0, kind, tr, prefix=prefix, rule_cache_key=cache_key,
+		)
+		await safe_edit_message(msg, text, markup)
+		await callback.answer()
+		return True
+
+	if action in ("bin", "uin"):
+		kind = "branch" if action == "bin" else "user"
+		_pending_inputs[(msg.chat.id, user_id)] = PendingRuleInput(
+			sub_id=0,
+			kind=kind,
+			prefix=prefix,
+			back_cb=f"{prefix}:m:{'brs' if kind == 'branch' else 'usrs'}:0",
+		)
+		prompt_key = "bot.filter_prompt_branch" if kind == "branch" else "bot.filter_prompt_user"
+		await msg.answer(
+			tr.t(prompt_key, repo=f"{len(pairs)} bindings"),
+			reply_markup=ForceReply(selective=True),
+		)
+		await callback.answer()
+		return True
+
+	if action == "delask":
+		text = tr.t("bot.batch_del_confirm", count=len(pairs))
+		markup = InlineKeyboardMarkup(inline_keyboard=[[
+			InlineKeyboardButton(text=tr.t("bot.cfg_btn_del_yes"), callback_data=f"{prefix}:m:del"),
+			InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data=f"{prefix}:m:open"),
+		]])
+		await safe_edit_message(msg, text, markup)
+		await callback.answer()
+		return True
+
+	if action == "del":
+		target_ids = [sub.id for _, sub in pairs]
+		removed = await db.bulk_remove_subscriptions(target_ids)
+		clear_batch_session(msg.chat.id, user_id, prefix)
+		await safe_edit_message(
+			msg,
+			tr.t("bot.batch_unbound", count=removed),
+			InlineKeyboardMarkup(inline_keyboard=[[
+				InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data=session.back_cb)
+			]]),
+		)
+		await callback.answer()
+		return True
+
+	return False
+
+
+async def handle_pending_rule_input(message: Message, db: Database) -> bool:
+	"""Process a text reply adding branch/user regex or blacklist rules for single or batch targets."""
+	user = message.from_user
+	if user is None or not message.text:
+		return False
+	key = (message.chat.id, user.id)
+	pending = _pending_inputs.get(key)
+	if pending is None:
+		return False
+
+	raw_text = message.text.strip()
+	tr = get_translator(await db.get_language())
+	if raw_text.lower() == "/cancel":
+		_pending_inputs.pop(key, None)
+		await message.answer(tr.t("bot.filter_input_cancelled"))
+		return True
+
+	if raw_text.startswith("/"):
+		_pending_inputs.pop(key, None)
+		return False
+
+	tokens = split_rule_tokens(raw_text, split_spaces=True)
+	is_reset = raw_text.lower() in ("clear", "reset", "all")
+	if not is_reset:
+		for tok in tokens:
+			err = validate_filter_rule(tok)
+			if err is not None:
+				await message.answer(
+					tr.t("bot.filter_rule_invalid", rule=escape(tok), error=escape(err)),
+					reply_markup=ForceReply(selective=True),
+				)
+				return True
+
+	normalized_tokens = [
+		(_norm_user_rule(tok) if pending.kind == "user" else tok)
+		for tok in tokens
+	]
+
+	# Batch target
+	if pending.sub_id == 0:
+		session = get_batch_session(message.chat.id, user.id, pending.prefix)
+		if session is None:
+			_pending_inputs.pop(key, None)
+			await message.answer(tr.t("bot.batch_expired"))
+			return True
+		expected_chat = message.chat.id if pending.prefix == "grpcfg" else None
+		pairs = await _load_batch_pairs(db, session, expected_chat)
+		if not pairs:
+			_pending_inputs.pop(key, None)
+			await message.answer(tr.t("bot.batch_empty"))
+			return True
+
+		if is_reset:
+			new_lists = [[] for _ in pairs]
+		else:
+			new_lists = []
+			for _, sub in pairs:
+				raw = sub.branch_filter if pending.kind == "branch" else sub.user_filter
+				rules = parse_filter_rules(raw)
+				for tok in normalized_tokens:
+					if tok not in rules:
+						rules.append(tok)
+				new_lists.append(rules)
+
+		_pending_inputs.pop(key, None)
+		await _bulk_update_rules(db, pairs, pending.kind, new_lists)
+		cache_key = (message.chat.id, user.id, pending.prefix, pending.kind)
+		choices = await _get_batch_choices(pairs, pending.kind, cache_key, refresh=False)
+		text, markup = build_batch_rule_picker_view(
+			pairs, choices, 0, pending.kind, tr, prefix=pending.prefix, rule_cache_key=cache_key,
+		)
+		await message.answer(text, reply_markup=markup)
+		return True
+
+	# Single target
+	pair = await db.get_subscription_by_id(pending.sub_id)
+	if pair is None:
+		_pending_inputs.pop(key, None)
+		await message.answer(tr.t("bot.cfg_missing_item"))
+		return True
+	repo, sub = pair
+
+	if is_reset:
+		_pending_inputs.pop(key, None)
+		await _update_rules(db, sub, pending.kind, [])
+	else:
+		existing_raw = sub.branch_filter if pending.kind == "branch" else sub.user_filter
+		rules = parse_filter_rules(existing_raw)
+		for tok in normalized_tokens:
+			if tok not in rules:
+				rules.append(tok)
+		_pending_inputs.pop(key, None)
+		await _update_rules(db, sub, pending.kind, rules)
+
+	choices = await _get_choices(repo, pending.kind, refresh=False)
+	text, markup = build_rule_picker_view(repo, sub, choices, 0, pending.kind, tr, prefix=pending.prefix)
+	await message.answer(text, reply_markup=markup)
+	return True
+
+
+async def _load_scoped_sub(
+	db: Database,
+	sub_id: int,
+	expected_chat_id: int | None,
+) -> tuple[Repository, Subscription] | None:
+	pair = await db.get_subscription_by_id(sub_id)
+	if pair is None:
+		return None
+	repo, sub = pair
+	if expected_chat_id is not None and (sub.transport != "telegram" or sub.chat_id != expected_chat_id):
+		return None
+	return repo, sub
+
+
+def _safe_int(value: str) -> int | None:
+	try:
+		return int(value)
+	except ValueError:
+		return None

@@ -1,0 +1,13 @@
+services:
+  repositorio:
+    build: .
+    container_name: repositorio
+    restart: unless-stopped
+    ports:
+      - "8420:8420"
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data
+    environment:
+      - REPOSITORIO_DB_PATH=/app/data/repositorio.db

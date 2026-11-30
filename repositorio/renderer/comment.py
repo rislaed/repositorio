@@ -1,0 +1,166 @@
+"""Comment event card renderer."""
+
+from __future__ import annotations
+import random
+
+import cairo
+
+from ..consts import MAX_COMMENT_LINES, MAX_REPLY_LINES
+from ..events import CommentEvent
+from ..i18n import get_translator
+from .components import (
+	card_to_png,
+	centered_baseline,
+	create_card,
+	draw_accent_bar,
+	draw_avatar,
+	draw_context_header,
+	draw_reply_arrow,
+	draw_text_ellipsis,
+	draw_text_shadowed,
+	measure_text,
+	resolve_card_height,
+	set_font,
+)
+from .markdown import draw_markdown_block, measure_markdown_block, measure_markdown_overflow
+from .theme import (
+	ACCENT_BAR_WIDTH,
+	ACCENT_COMMENT,
+	AVATAR_RENDER_RADIUS,
+	AVATAR_RENDER_SIZE,
+	CARD_PADDING,
+	CARD_WIDTH,
+	ELEMENT_GAP,
+	FONT_FAMILY,
+	FONT_SIZE_BODY,
+	FONT_SIZE_SMALL,
+	HEADER_HEIGHT,
+	LINE_HEIGHT_BODY,
+	MIN_CARD_HEIGHT,
+	REPLY_BAR_COLOR,
+	SECTION_GAP,
+	TEXT_MUTED,
+	TEXT_PRIMARY,
+	TEXT_SECONDARY,
+)
+
+REPLY_INDENT = 14
+
+
+def render_comment_card(
+	event: CommentEvent,
+	avatars: dict[str, cairo.ImageSurface | None],
+	tail_rng: random.Random | None = None,
+	lang: str = "en",
+) -> bytes:
+	"""Render a comment-event card and return PNG bytes."""
+	tr = get_translator(lang)
+	x_start = ACCENT_BAR_WIDTH + CARD_PADDING
+	content_w = CARD_WIDTH - x_start - CARD_PADDING
+
+	# ------------------------------------------------------------------
+	# Height pre-calculation
+	# ------------------------------------------------------------------
+	raw_height = CARD_PADDING + HEADER_HEIGHT
+
+	has_reply = bool(event.reply_to_body and event.reply_to_body.strip())
+	if has_reply:
+		reply_body_h, _ = measure_markdown_block(
+			event.reply_to_body or "", content_w - REPLY_INDENT, MAX_REPLY_LINES,
+			FONT_SIZE_SMALL, LINE_HEIGHT_BODY,
+		)
+		raw_height += SECTION_GAP
+		if event.reply_to_author:
+			raw_height += LINE_HEIGHT_BODY
+		raw_height += reply_body_h + ELEMENT_GAP + 14
+
+	body_h, _, _ = measure_markdown_overflow(
+		event.body, content_w, MAX_COMMENT_LINES,
+		FONT_SIZE_BODY, LINE_HEIGHT_BODY,
+	)
+	raw_height += SECTION_GAP + body_h
+	raw_height += SECTION_GAP + AVATAR_RENDER_SIZE + CARD_PADDING
+
+	height = resolve_card_height(raw_height, CARD_WIDTH)
+
+	# ------------------------------------------------------------------
+	# Surface
+	# ------------------------------------------------------------------
+	surface, ctx = create_card(CARD_WIDTH, height, tail_rng=tail_rng)
+	draw_accent_bar(ctx, 0, height, ACCENT_COMMENT)
+
+	y = float(CARD_PADDING)
+
+	# --- Header (repo on left; branch pill shifted left of bold #PR when PR context) ---
+	draw_context_header(
+		ctx, y, event.repository,
+		event.context_type, event.context_ref, event.context_branch, ACCENT_COMMENT,
+	)
+	y += HEADER_HEIGHT
+
+	# --- Original message (up to 2 lines, no italics) with arrow after it ---
+	if has_reply:
+		y += SECTION_GAP
+		quote_top = y
+
+		if event.reply_to_author:
+			set_font(ctx, FONT_FAMILY, FONT_SIZE_SMALL, bold=True)
+			ascent = ctx.font_extents()[0]
+			draw_text_ellipsis(
+				ctx, x_start + REPLY_INDENT, y + ascent,
+				event.reply_to_author.display_name, content_w - REPLY_INDENT, TEXT_MUTED,
+			)
+			y += LINE_HEIGHT_BODY
+
+		set_font(ctx, FONT_FAMILY, FONT_SIZE_SMALL)
+		ascent = ctx.font_extents()[0]
+		drawn_reply_h = draw_markdown_block(
+			ctx, x_start + REPLY_INDENT, y + ascent,
+			event.reply_to_body or "", content_w - REPLY_INDENT,
+			MAX_REPLY_LINES, FONT_SIZE_SMALL, LINE_HEIGHT_BODY, TEXT_MUTED,
+		)
+		y += drawn_reply_h
+
+		ctx.rectangle(x_start + 2, quote_top + 2, 2.5, max(10.0, y - quote_top - 4))
+		ctx.set_source_rgb(*REPLY_BAR_COLOR)
+		ctx.fill()
+
+		y += 4
+		draw_reply_arrow(ctx, x_start + 3, y, 13, TEXT_PRIMARY)
+		y += 13 + ELEMENT_GAP
+	else:
+		y += SECTION_GAP
+
+	# --- Comment body (up to MAX_COMMENT_LINES, fading cleanly to alpha 0 when longer) ---
+	set_font(ctx, FONT_FAMILY, FONT_SIZE_BODY)
+	ascent = ctx.font_extents()[0]
+	draw_markdown_block(
+		ctx, x_start, y + ascent,
+		event.body, content_w, MAX_COMMENT_LINES,
+		FONT_SIZE_BODY, LINE_HEIGHT_BODY, TEXT_PRIMARY,
+		fade_on_overflow=True,
+	)
+
+	# --- Author row anchored at bottom ---
+	author_y = height - CARD_PADDING - AVATAR_RENDER_SIZE
+	author_cy = author_y + AVATAR_RENDER_SIZE / 2
+	avatar_surface = avatars.get(event.author.username)
+	draw_avatar(
+		ctx, x_start + AVATAR_RENDER_RADIUS, author_cy,
+		AVATAR_RENDER_RADIUS,
+		surface=avatar_surface,
+		fallback_letter=event.author.display_name[:1].upper() if event.author.display_name else "?",
+	)
+
+	set_font(ctx, FONT_FAMILY, FONT_SIZE_BODY, bold=True)
+	name_baseline = centered_baseline(ctx, author_cy)
+	commented_label = tr.t("cards.comment.commented")
+	commented_w, _ = measure_text(ctx, commented_label)
+	name_x = x_start + AVATAR_RENDER_SIZE + ELEMENT_GAP
+	max_name_w = max(60.0, content_w - AVATAR_RENDER_SIZE - ELEMENT_GAP - commented_w - 8)
+	drawn_name_w = draw_text_ellipsis(
+		ctx, name_x, name_baseline, event.author.display_name, max_name_w, TEXT_PRIMARY,
+	)
+	draw_text_shadowed(ctx, name_x + drawn_name_w + 8, name_baseline, commented_label, ACCENT_COMMENT)
+
+	return card_to_png(surface)

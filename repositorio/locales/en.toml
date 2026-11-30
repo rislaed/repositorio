@@ -1,0 +1,226 @@
+[meta]
+code = "en"
+label = "🇬🇧 English"
+
+[cards.plurals.commit]
+one = "commit"
+few = "commits"
+many = "commits"
+
+[cards.plurals.file]
+one = "file"
+few = "files"
+many = "files"
+
+[cards.duration]
+s = "{n}s"
+m = "{n}m"
+h = "{n}h"
+
+[cards.push]
+force_pushed = "force pushed"
+pushed = "pushed"
+more_commits = "+{count} more commits"
+summary = "{commits} and {files} changed"
+
+[cards.pr]
+opened = "opened"
+merged = "merged"
+closed = "closed"
+no_conflicts = "No conflicts"
+conflicts = "Merge conflicts"
+checking = "Checking mergeability"
+
+[cards.comment]
+commented = "commented"
+
+[cards.release]
+released = "released"
+
+[cards.ci]
+passed = "Pipeline passed"
+failed = "Pipeline failed"
+running = "Pipeline running"
+completed_in = "{status} in {duration}"
+running_for = "Running for {duration}"
+
+[cards.actions]
+open_in_browser = "🌐 Open"
+compare = "🔀"
+commit = "🔗"
+branch = "🌿"
+comment = "💬"
+release = "🚀 {tag}"
+release_short = "🚀"
+pipeline = "⚡"
+pr = "PR #{number}"
+mr = "MR #{number}"
+diff_show = "💻"
+diff_hide = "✖️"
+diff_expired = "Diff preview cache expired"
+
+[bot]
+start = """<b>Repositorio</b> — unified repository event notifier for Telegram &amp; Discord.
+
+Commands (bot DM):
+/settings — interactive settings, linked groups &amp; bindings menu
+/repos — list configured repositories
+/add &lt;github|gitlab&gt; &lt;owner/repo&gt; — add a repository
+/remove &lt;owner/repo&gt; — remove a repository
+/bindings [owner/repo] — manage Telegram &amp; Discord bindings
+/linkgroup [owner/repo] — generate a <code>@bot HASH</code> code to link a group
+/chat [chat_id] &lt;owner/repo&gt; — bind a Telegram chat
+/discord &lt;owner/repo&gt; &lt;webhook_url&gt; [events...] — bind a Discord webhook (defaults to push)
+/unbind &lt;#id&gt; — remove a binding
+/branches [#id | [chat_id] owner/repo] [rules...] — branch filter (whitelist / regex / <code>!blacklist</code>)
+/users [#id | [chat_id] owner/repo] [rules...] — user filter (whitelist / regex / <code>!blacklist</code>)
+/events [#id | [chat_id] owner/repo] [types...] — set event filter
+/status — show bot status"""
+
+repos_empty = "No repositories configured. Use /add to add one."
+repos_no_webhook = "no webhook"
+add_usage = "Usage: /add &lt;github|gitlab&gt; &lt;owner/repo&gt;"
+add_bad_platform = "Platform must be one of: {platforms}."
+add_exists = "Repository <code>{repo}</code> is already configured."
+add_webhook_failed = "Failed to create {platform} webhook: <code>{error}</code>"
+add_success = "✅ Added <code>{repo}</code> ({platform})\nWebhook ID: <code>{webhook_id}</code>\nSubscribed this chat to all events."
+
+remove_usage = "Usage: /remove &lt;owner/repo&gt;"
+remove_not_found = "Repository <code>{repo}</code> not found."
+remove_success = "🗑 Removed <code>{repo}</code> and all its bindings."
+
+branches_usage = "Usage: /branches &lt;#id | [chat_id] owner/repo&gt; [pattern]"
+branches_no_subs = "No bindings for this repository."
+branches_header = "Branch filters for <code>{repo}</code>:"
+binding_filter_line = "• <b>#{id}</b> {target}: <code>{value}</code>"
+branches_updated = "✅ Branch filter for <b>#{id}</b> ({target}, <code>{repo}</code>) set to <code>{pattern}</code>"
+sub_missing = "No Telegram binding found for that chat. Use /chat first."
+binding_not_found = "Binding <code>#{id}</code> not found."
+
+events_usage = "Usage: /events &lt;#id | [chat_id] owner/repo&gt; [types...]\nTypes: push, pull_request, comment, release, ci_status\nUse <code>all</code> to receive everything."
+events_header = "Event filters for <code>{repo}</code>:"
+events_invalid = "No valid event types. Choose from: {valid}"
+events_updated = "✅ Events for <b>#{id}</b> ({target}, <code>{repo}</code>) set to <code>{events}</code>"
+
+chat_usage = "Usage: /chat &lt;chat_id&gt; &lt;owner/repo&gt;\nor: /chat &lt;owner/repo&gt;"
+chat_bad_id = "Invalid chat ID."
+chat_repo_missing = "Repository <code>{repo}</code> not found. Add it first with /add."
+chat_success = "✅ Binding <b>#{id}</b>: chat <code>{chat_id}</code> subscribed to <code>{repo}</code>"
+
+discord_usage = "Usage: /discord &lt;owner/repo&gt; &lt;webhook_url&gt; [events...]\nWithout events, defaults to <code>push</code> (images only, no buttons)."
+discord_bad_url = "Invalid Discord webhook URL. Expected <code>https://discord.com/api/webhooks/...</code>"
+discord_success = "✅ Discord binding <b>#{id}</b> (<code>{masked}</code>) added for <code>{repo}</code>\nEvents: <code>{events}</code> (photo-only, no buttons)"
+
+bindings_empty = "No bindings configured yet. Use /chat or /discord."
+bindings_title = "<b>Active Delivery Bindings</b>"
+unbind_usage = "Usage: /unbind &lt;#id&gt;"
+unbind_success = "🗑 Removed binding <b>#{id}</b> ({target}) from <code>{repo}</code>."
+
+status_title = "<b>Repositorio Status</b>"
+status_language = "<b>Language:</b> {label} (<code>{code}</code>)"
+status_empty = "No repositories configured."
+status_repos = "<b>Repositories:</b> {count}"
+status_repo_line = "  {icon} <code>{repo}</code> ({platform}) — {subs} binding(s)"
+status_subs_total = "<b>Total bindings:</b> {count} (Telegram: {tg}, Discord: {dc} | Linked groups: {groups})"
+
+settings_title = "<b>Repositorio Settings</b>\n\nLanguage: {label} (<code>{code}</code>)\nRepositories: <b>{repos}</b> | Bindings: <b>{subs}</b>\n\nSelect language, linked groups, or bindings:"
+lang_unknown = "Unknown language <code>{code}</code>. Available: {available}"
+lang_updated = "✅ Language switched to {label} (<code>{code}</code>)"
+
+users_usage = "Usage: /users &lt;#id | [chat_id] owner/repo&gt; [rules...]\nExamples: <code>rislaed</code>, <code>*, !dependabot[bot]</code>, <code>clear</code>"
+users_header = "User filters for <code>{repo}</code>:"
+users_updated = "✅ Users for <b>#{id}</b> ({target}, <code>{repo}</code>): <code>{pattern}</code>"
+
+cfg_btn_repos = "📦 Repositories &amp; Bindings ({count}/{subs})"
+cfg_btn_groups = "👥 Linked Groups ({count})"
+cfg_btn_back = "« Back"
+cfg_btn_bind_here = "➕ Bind this chat"
+cfg_btn_link_group_repo = "🔗 Link group"
+cfg_btn_new_group_code = "➕ Generate @bot HASH code"
+cfg_btn_unlink_group = "🗑 Unlink group"
+cfg_btn_branches = "🌿 Branches{badge}"
+cfg_btn_users = "👤 Users{badge}"
+cfg_btn_unbind = "🗑 Unbind"
+cfg_btn_del_yes = "✅ Yes, unbind"
+cfg_btn_open_binding = "⚙️ Configure #{id}"
+cfg_repos_title = "<b>Repositories &amp; Bindings</b>"
+cfg_repo_header = "<b>{repo}</b> ({platform} · {webhook})"
+cfg_discord_hint = "To attach Discord (images only): <code>/discord {repo} &lt;webhook_url&gt;</code>"
+cfg_groups_title = "<b>Linked Telegram Groups</b>\nLink a group by generating a code and sending <code>@bot HASH</code> inside the target group:"
+cfg_groups_empty = "No groups linked yet."
+cfg_group_detail_header = "<b>Group: {title}</b> (<code>{chat_id}</code>)"
+cfg_group_no_repos = "No repositories bound to this group yet."
+cfg_group_unlinked = "🗑 Group unlinked from DM list."
+cfg_sub_detail = "<b>Binding #{id}</b> · <code>{repo}</code>\nTarget: {target} (<code>{transport}</code>)\nEvents: <code>{events}</code>\nBranches: <code>{branch}</code>\nUsers: <code>{users}</code>"
+cfg_missing_item = "Repository or binding no longer exists."
+cfg_bound_here = "✅ Chat bound as #{id}"
+cfg_ev_empty = "Keep at least one event or tap all."
+cfg_del_confirm = "Remove binding <b>#{id}</b> ({target}) from <code>{repo}</code>?"
+cfg_unbound = "🗑 Binding #{id} removed."
+
+link_code_created = "🔑 Send this message in the target Telegram group (valid 15 min):\n<code>@{bot} {token}</code>"
+link_code_invalid = "❌ Invalid or expired link code."
+link_group_success = "✅ Group <b>{title}</b> linked! Open /settings here or configure it in bot DM."
+link_group_success_repo = "✅ Group <b>{title}</b> linked and subscribed to <code>{repo}</code>!"
+
+filter_all_default = "* (all by default)"
+filter_mode_all = "  <i>All allowed (default when no rules added)</i>"
+filter_mode_all_badge = "Default: all allowed"
+filter_mode_whitelist = "Whitelist active ({count} rule(s))"
+filter_branches_title = "<b>🌿 Branch Filter</b> · #{id} (<code>{repo}</code>)\nMode: <b>{mode}</b>\nRules:\n{rules}"
+filter_branches_tip = "<i>Any rule enables whitelist mode. Prefix with <code>!</code> to exclude (e.g. add <code>*</code> first, then <code>!wip/*</code> or <code>!/^tmp-/</code>).</i>"
+filter_users_title = "<b>👤 User Filter</b> · #{id} (<code>{repo}</code>)\nMode: <b>{mode}</b>\nRules:\n{rules}"
+filter_users_tip = "<i>Filter by GitHub/GitLab username. Use <code>*</code> + <code>!dependabot[bot]</code> to exclude bots, or list allowed logins.</i>"
+filter_btn_add_rule = "✏️ Regex / !Rule"
+filter_btn_reset = "↺ Reset (All)"
+filter_no_api_choices = "Could not load list from platform API; add rules manually."
+filter_prompt_branch = "Send branch rules for <code>{repo}</code> (space/comma separated), e.g.:\n<code>main release/*</code> or <code>/^feat-\\d+/ !feat-0</code>\nSend /cancel to abort."
+filter_prompt_user = "Send username rules for <code>{repo}</code> (space/comma separated), e.g.:\n<code>rislaed !dependabot[bot]</code> or <code>/^dev-/</code>\nSend /cancel to abort."
+filter_input_cancelled = "Input cancelled."
+filter_rule_invalid = "❌ Invalid rule <code>{rule}</code>: <code>{error}</code>"
+
+grp_settings_title = "<b>Group Settings · {title}</b>\nConfigure repositories bound to this chat:"
+grp_no_repos = "No repositories are bound to this group yet."
+grp_repo_summary = "events: <code>{events}</code> | branches: <code>{branches}</code> | users: <code>{users}</code>"
+grp_choose_repo = "Multiple repositories bound. Specify one: {repos}"
+grp_branches_status = "🌿 Branch rules for <code>{repo}</code>: <code>{rules}</code>"
+grp_branches_updated = "✅ Branch rules for <code>{repo}</code> updated: <code>{rules}</code>"
+grp_users_status = "👤 User rules for <code>{repo}</code>: <code>{rules}</code>"
+grp_users_updated = "✅ User rules for <code>{repo}</code> updated: <code>{rules}</code>"
+grp_events_status = "⚡ Enabled events for <code>{repo}</code>: <code>{events}</code>"
+grp_events_updated = "✅ Events for <code>{repo}</code> updated: <code>{events}</code>"
+grp_btn_open_settings = "⚙️ Group settings"
+
+cfg_btn_bindings_multi = "☑️ Multi-edit bindings"
+cfg_btn_add_remote = "➕ Add from account"
+bindings_multi_title = "<b>☑️ Select bindings</b> ({selected}/{total}):"
+
+browser_pick_owner = "Authors / Organizations: <b>{owners}</b> (repositories: <b>{repos}</b>)"
+browser_owner_repos = "Author <b>{owner}</b> · <b>{count}</b> repo(s):"
+browser_multi_hint = "☑️ Multi-select active: <b>{count}</b> selected"
+browser_btn_multi_on = "☑️ Multi-select"
+browser_btn_multi_off = "✖ Done selecting"
+browser_btn_all_here = "☑️ All here"
+browser_btn_configure = "⚙️ Configure ({count})"
+browser_btn_clear_sel = "✖ Clear"
+
+add_remote_title = "<b>➕ Add Repository from Account</b>"
+add_remote_empty = "No repositories returned by configured platform tokens. Set REPOSITORIO_GITHUB_TOKEN / REPOSITORIO_GITLAB_TOKEN or use /add &lt;github|gitlab&gt; &lt;owner/repo&gt;."
+add_remote_btn_batch = "➕ Add selected ({count})"
+add_remote_one_ok = "✅ Added {name} (webhook #{id})"
+add_remote_batch_done = "✅ Added {added} repository(ies) (failed: {failed})"
+
+batch_title = "<b>⚙️ Batch Edit</b> · <b>{count}</b> binding(s)"
+batch_more_preview = "<i>... and {count} more</i>"
+batch_filter_cycle = "🎯 Scope: {mode}"
+batch_filter_all = "all transports"
+batch_btn_repo_all = "⚡ Edit all ({count})"
+batch_btn_unbind = "🗑 Unbind all ({count})"
+batch_branches_header = "<b>🌿 Batch Branches</b> ({count} binding(s))\n{preview}"
+batch_users_header = "<b>👤 Batch Users</b> ({count} binding(s))\n{preview}"
+batch_rule_removed = "Removed '{rule}' from {count} binding(s)"
+batch_del_confirm = "Unbind all <b>{count}</b> selected binding(s)?"
+batch_unbound = "🗑 Removed {count} binding(s)."
+batch_expired = "Multi-selection expired; select items again."
+batch_empty = "No matching bindings selected."
+batch_no_bindings_in_repos = "Selected repositories have no bindings yet."

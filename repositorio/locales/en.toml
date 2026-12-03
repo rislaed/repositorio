@@ -158,7 +158,7 @@ paths_usage = "Usage: /paths &lt;#id | [chat_id] owner/repo&gt; [rules...]\nExam
 paths_header = "Path filters for <code>{repo}</code>:"
 paths_updated = "✅ Path filter for <b>#{id}</b> ({target}, <code>{repo}</code>): <code>{pattern}</code>"
 
-cfg_btn_repos = "📦 Repositories &amp; Bindings ({count}/{subs})"
+cfg_btn_repos = "📦 Repositories & Bindings ({count}/{subs})"
 cfg_btn_groups = "👥 Linked Groups ({count})"
 cfg_btn_back = "« Back"
 cfg_btn_bind_here = "➕ Bind this chat"

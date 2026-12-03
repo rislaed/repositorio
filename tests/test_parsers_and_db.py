@@ -3050,9 +3050,15 @@ async def test_per_binding_lang_card_size_telegram_ui_and_plain_toasts(tmp_path)
 		assert "cfg:cardsize" not in home_cbs
 		assert not any((cb or "").startswith("set_lang:") for cb in home_cbs)
 
-		# English user opens same home menu and gets English UI via Telegram language_code
+		# English user opens same home menu and gets English UI via Telegram language_code (and plain-text buttons)
 		await settings_cmd.cb_settings_navigation(FakeCb("cfg:home", "en"))
-		assert "Repositorio Settings" in edits[-1][0]
+		en_home_text, en_home_markup = edits[-1]
+		assert "Repositorio Settings" in en_home_text
+		for row in en_home_markup.inline_keyboard:
+			for btn in row:
+				assert "&amp;" not in btn.text
+				assert "&lt;" not in btn.text
+				assert "&gt;" not in btn.text
 
 		# Per-binding card_size & language cycling works on both Telegram and Discord bindings
 		for expected in ("4:1", "3:1", "tail", "auto"):

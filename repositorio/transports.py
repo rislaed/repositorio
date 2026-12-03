@@ -755,80 +755,59 @@ class PreviewStore:
 			del self._entries[k]
 
 
-def _join_og_text(*parts: str, limit: int = 240) -> str:
-	cleaned = [" ".join((p or "").split()) for p in parts if p and p.strip()]
-	combined = " — ".join(cleaned)
-	if len(combined) <= limit:
-		return combined
-	cut = combined[:limit].rstrip()
+def _truncate_og(text: str, limit: int = 76) -> str:
+	lines = (text or "").splitlines()
+	first_line = " ".join(lines[0].split()) if lines else ""
+	if len(first_line) <= limit:
+		return first_line
+	cut = first_line[:limit].rstrip()
 	if " " in cut and len(cut) > 20:
 		cut = cut.rsplit(" ", 1)[0].rstrip()
 	return f"{cut}..."
 
 
 def build_event_og_metadata(event: RepositoryEvent, tr: Translator) -> tuple[str, str]:
-	"""Return ``(site_name, title)`` OpenGraph metadata for ``link_preview`` without ``og:description``."""
-	is_gl = event.platform == "gitlab"
+	"""Return concise ``(site_name, title)`` OpenGraph metadata for ``link_preview``."""
+	site = event.repository
 	if isinstance(event, PushEvent):
 		if len(event.commits) == 1:
 			commit = event.commits[0]
 			sha = (commit.sha or event.after_sha)[:8]
-			sha_ok = _is_real_sha(sha)
-			site = f"Commit {sha} · {event.repository}" if sha_ok else event.repository
-			body_text = _join_og_text(commit.message, commit.description, limit=240)
-			if body_text and sha_ok:
-				title = f"{body_text} ({sha})"
-			else:
-				title = body_text or sha or event.repository
-			return site, title
+			msg = _truncate_og(commit.message, 76)
+			if msg and sha and _is_real_sha(sha):
+				return site, f"{msg} ({sha})"
+			return site, msg or sha or event.repository
 		count_label = tr.plural("commit", len(event.commits))
 		sha = event.after_sha[:8] if _is_real_sha(event.after_sha) else ""
-		site = f"{event.branch} · {event.repository}" if event.branch else event.repository
-		first_msg = _join_og_text(event.commits[0].message, event.commits[0].description, limit=180) if event.commits else ""
+		first_msg = _truncate_og(event.commits[0].message, 52) if event.commits else ""
 		head = f"{count_label} ({event.branch})" if event.branch else count_label
 		if first_msg and sha:
-			title = f"{head}: {first_msg} ({sha})"
-		elif first_msg:
-			title = f"{head}: {first_msg}"
-		else:
-			title = f"{head} ({sha})" if sha else head
-		return site, title
+			return site, f"{head}: {first_msg} ({sha})"
+		if first_msg:
+			return site, f"{head}: {first_msg}"
+		return site, f"{head} ({sha})" if sha else head
 	if isinstance(event, PullRequestEvent):
-		ref_lbl = f"{'MR' if is_gl else 'PR'} #{event.number}" if event.number else ("MR" if is_gl else "PR")
-		site = f"{ref_lbl} · {event.repository}"
-		raw_title = event.title or ""
-		full_text = _join_og_text(raw_title, event.description, limit=240)
-		title = f"{full_text} (#{event.number})" if full_text else f"#{event.number}"
-		return site, title
+		title = _truncate_og(event.title, 76)
+		return site, f"{title} (#{event.number})" if title else f"#{event.number}"
 	if isinstance(event, CommentEvent):
+		body = _truncate_og(event.body, 64)
 		ctx = f"#{event.context_ref}" if event.context_type == "pull_request" else event.context_ref[:8]
-		site = f"{ctx} · {event.repository}" if ctx else event.repository
-		body = _join_og_text(event.body, limit=200)
 		author = f"@{event.author.username}" if event.author.username else ""
 		prefix = f"{author}: " if author else ""
 		suffix = f" ({ctx})" if ctx else ""
-		title = f"{prefix}{body}{suffix}".strip() or event.repository
-		return site, title
+		return site, f"{prefix}{body}{suffix}".strip() or event.repository
 	if isinstance(event, ReleaseEvent):
-		site = f"Release {event.tag} · {event.repository}" if event.tag else event.repository
 		prefix = "[Pre-release] " if event.prerelease else ""
 		if event.name and event.name != event.tag:
-			rel_text = _join_og_text(event.name, event.body, limit=220)
-			title = f"{prefix}{rel_text} ({event.tag})"
-		else:
-			body_text = _join_og_text(event.body, limit=200)
-			base_lbl = event.tag or event.repository
-			title = f"{prefix}{base_lbl} — {body_text}" if body_text else f"{prefix}{base_lbl}"
-		return site, title
+			return site, f"{prefix}{_truncate_og(event.name, 64)} ({event.tag})"
+		return site, f"{prefix}{event.tag or event.repository}"
 	if isinstance(event, CIStatusEvent):
 		status_map = {"success": "passed", "failure": "failed", "pending": "running", "canceled": "canceled"}
 		status_key = status_map.get(event.status, "running")
 		status_text = tr.t(f"cards.ci.{status_key}")
 		branch = f" ({event.branch})" if event.branch else ""
-		dur = f" · {event.duration_seconds}s" if event.duration_seconds else ""
-		title = f"{status_text}: {event.pipeline_name}{branch}{dur}"
-		return f"CI · {event.repository}", title
-	return event.repository, event.repository
+		return site, f"{status_text}: {event.pipeline_name}{branch}"
+	return site, event.repository
 
 
 def build_event_og_title(event: RepositoryEvent, tr: Translator) -> str:
@@ -1076,7 +1055,7 @@ def build_event_text_message(
 			ctx_title_esc = escape(event.context_title)
 			title_href = url or ctx_url
 			lines.append(f'<a href="{escape(title_href)}">{ctx_title_esc}</a>' if title_href else ctx_title_esc)
-		snippet = escape(_join_og_text(event.body, limit=220))
+		snippet = escape(_truncate_og(event.body, 220))
 		lines.append(f"<b>{escape(event.author.display_name)}:</b> {snippet}")
 	elif isinstance(event, ReleaseEvent):
 		rel_lbl = tr.t("cards.release.prerelease" if event.prerelease else "cards.release.released")

@@ -1951,7 +1951,7 @@ async def test_telegram_link_preview_mode_and_opengraph_routes(tmp_path):
 			assert 'property="og:image:width"' in og_html
 			assert 'property="og:image:height"' in og_html
 			assert f'<meta property="og:url" content="https://repositorio.inner-core.org/p/{token}"' in og_html
-			assert '<meta property="og:site_name" content="Commit 2222222 · rislaed/repositorio"' in og_html
+			assert '<meta property="og:site_name" content="rislaed/repositorio"' in og_html
 			assert 'property="og:description"' not in og_html
 			assert 'name="twitter:description"' not in og_html
 			assert '<meta property="og:title" content="feat: link preview (2222222)"' in og_html
@@ -2010,9 +2010,7 @@ async def test_telegram_link_preview_mode_and_opengraph_routes(tmp_path):
 				)
 			],
 		)
-		assert build_event_og_title(long_commit, tr_ru) == (
-			"Default block sources are no longer rebuilt from the old level when leaving a world cleanly (bec85117)"
-		)
+		assert build_event_og_title(long_commit, tr_ru).endswith("... (bec85117)")
 
 		multi_push = PushEvent(
 			repository="rislaed/repositorio",
@@ -3765,15 +3763,15 @@ async def test_draft_dedup_pr_description_og_desc_and_link_preview_deferral(tmp_
 
 	tr_en = Translator("en")
 	site, og_title = build_event_og_metadata(mr, tr_en)
-	assert site == "MR #105 · zheka2304/innercore-1.16"
-	assert og_title == "Draft: Implemented mouse support for full-keyboard gameplay — Adds pointer capture and virtual cursor. (#105)"
+	assert site == "zheka2304/innercore-1.16"
+	assert og_title == "Draft: Implemented mouse support for full-keyboard gameplay (#105)"
 	assert "[Draft]" not in og_title
 
 	# Verify PR link_preview summary places 🔍 cleanly without parentheses
 	summary_html = _build_link_preview_summary(mr, tr_en)
 	assert "diffs\">🔍</a>)" not in summary_html and " <a href=" in summary_html and ">🔍</a>" in summary_html
 
-	# Commit title and description fold into og:title (with clean clamping >240 chars) without og:description
+	# og:site_name uses repository only and og:title stays compact single-line without description bloat
 	long_push = PushEvent(
 		repository="rislaed/repositorio",
 		platform="github",
@@ -3792,11 +3790,9 @@ async def test_draft_dedup_pr_description_og_desc_and_link_preview_deferral(tmp_
 		],
 	)
 	p_site, p_title = build_event_og_metadata(long_push, tr_en)
-	assert p_site == "Commit bec85117 · rislaed/repositorio"
-	assert p_title == (
-		"Default block sources are no longer rebuilt from the old level when leaving a world cleanly"
-		" — Detailed explanation paragraph. (bec85117)"
-	)
+	assert p_site == "rislaed/repositorio"
+	assert p_title.endswith("... (bec85117)")
+	assert "Detailed explanation paragraph." not in p_title
 
 	# Rendering PR with description produces a taller PNG than without description
 	png_with_desc = render_event(mr, {}, lang="en")

@@ -3068,7 +3068,7 @@ async def test_per_binding_lang_card_size_telegram_ui_and_plain_toasts(tmp_path)
 				assert "&gt;" not in btn.text
 
 		# Per-binding card_size & language cycling works on both Telegram and Discord bindings
-		for expected in ("4:1", "3:1", "tail", "auto"):
+		for expected in ("4:1", "3:1", "tail", "2:1", "16:9", "auto"):
 			await settings_cmd.cb_settings_navigation(FakeCb(f"cfg:csz:{dc_id}", "ru"))
 			pair_now = await db.get_subscription_by_id(dc_id)
 			assert pair_now is not None and pair_now[1].card_size == expected
@@ -3131,11 +3131,11 @@ async def test_per_binding_lang_card_size_telegram_ui_and_plain_toasts(tmp_path)
 		# Batch edit updates language and card_size uniformly across all selected bindings
 		filters_ui.set_batch_session(2085149796, 2085149796, "cfg", [tg_id, dc_id], back_cb="cfg:repos")
 		await settings_cmd.cb_settings_navigation(FakeCb("cfg:m:lng", "ru"))  # first is tg (ru) -> cycles to en
-		await settings_cmd.cb_settings_navigation(FakeCb("cfg:m:csz", "ru"))  # first is tg (tail) -> cycles to auto
+		await settings_cmd.cb_settings_navigation(FakeCb("cfg:m:csz", "ru"))  # first is tg (tail) -> cycles to 2:1
 		assert (await db.get_subscription_by_id(tg_id))[1].lang == "en"
 		assert (await db.get_subscription_by_id(dc_id))[1].lang == "en"
-		assert (await db.get_subscription_by_id(tg_id))[1].card_size == "auto"
-		assert (await db.get_subscription_by_id(dc_id))[1].card_size == "auto"
+		assert (await db.get_subscription_by_id(tg_id))[1].card_size == "2:1"
+		assert (await db.get_subscription_by_id(dc_id))[1].card_size == "2:1"
 	finally:
 		filters_ui.clear_ui_state()
 		settings_cmd.set_database(old_settings_db)

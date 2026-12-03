@@ -5,7 +5,7 @@ import random
 
 import cairo
 
-from ..consts import MAX_COMMENT_LINES, MAX_REPLY_LINES
+from ..consts import MAX_COMMENT_LINES, MAX_REPLY_LINES, MAX_TITLE_LINES
 from ..events import CommentEvent
 from ..i18n import get_translator
 from .components import (
@@ -22,6 +22,7 @@ from .components import (
 	measure_card_title,
 	measure_text,
 	resolve_card_height,
+	resolve_card_metrics,
 	set_font,
 )
 from .markdown import draw_markdown_block, measure_markdown_block, measure_markdown_overflow
@@ -38,6 +39,7 @@ from .theme import (
 	FONT_SIZE_SMALL,
 	HEADER_HEIGHT,
 	LINE_HEIGHT_BODY,
+	LINE_HEIGHT_TITLE,
 	MIN_CARD_HEIGHT,
 	REPLY_BAR_COLOR,
 	SECTION_GAP,
@@ -90,6 +92,7 @@ def render_comment_card(
 	raw_height += SECTION_GAP + AVATAR_RENDER_SIZE + CARD_PADDING
 
 	height = resolve_card_height(raw_height, CARD_WIDTH, min_size_mode=min_size_mode)
+	m = resolve_card_metrics(height, raw_height)
 
 	# ------------------------------------------------------------------
 	# Surface
@@ -97,71 +100,83 @@ def render_comment_card(
 	surface, ctx = create_card(CARD_WIDTH, height, tail_rng=tail_rng, min_size_mode=min_size_mode)
 	draw_accent_bar(ctx, 0, height, ACCENT_COMMENT)
 
-	y = float(CARD_PADDING)
+	y = m.pad_y
+	author_y = height - m.pad_y - m.avatar_size
+	avatar_r = m.avatar_size / 2
+	author_cy = author_y + avatar_r
 
 	# --- Header (repo on left; branch pill shifted left of bold #PR when PR context) ---
 	draw_context_header(
 		ctx, y, event.repository,
 		event.context_type, event.context_ref, event.context_branch, ACCENT_COMMENT,
 	)
-	y += HEADER_HEIGHT
+	y += m.header_h
 
 	# --- Commit / PR subject title (unified style across all cards) ---
 	if has_context_title:
-		y += SECTION_GAP
 		ctx_line = event.context_title.splitlines()[0].strip()
-		y += draw_card_title(ctx, x_start, y, ctx_line, content_w)
+		avail_for_title_and_body = author_y - m.section_gap - (y + m.section_gap)
+		max_t_lines = 1 if avail_for_title_and_body < (LINE_HEIGHT_TITLE * 2 + m.section_gap + m.line_height_body) else MAX_TITLE_LINES
+		if avail_for_title_and_body >= LINE_HEIGHT_TITLE + m.line_height_body:
+			y += m.section_gap
+			y += draw_card_title(ctx, x_start, y, ctx_line, content_w, max_lines=max_t_lines)
 
 	# --- Original message (up to 2 lines, no italics) with arrow after it ---
 	if has_reply:
-		y += SECTION_GAP
-		quote_top = y
+		quote_need = (LINE_HEIGHT_BODY if event.reply_to_author else 0) + reply_body_h + m.element_gap + 14 + m.section_gap
+		avail_after_quote = author_y - m.section_gap - (y + m.section_gap + quote_need)
+		if avail_after_quote >= m.line_height_body:
+			y += m.section_gap
+			quote_top = y
 
-		if event.reply_to_author:
-			set_font(ctx, FONT_FAMILY, FONT_SIZE_SMALL, bold=True)
+			if event.reply_to_author:
+				set_font(ctx, FONT_FAMILY, FONT_SIZE_SMALL, bold=True)
+				ascent = ctx.font_extents()[0]
+				draw_text_ellipsis(
+					ctx, x_start + REPLY_INDENT, y + ascent,
+					event.reply_to_author.display_name, content_w - REPLY_INDENT, TEXT_MUTED,
+				)
+				y += LINE_HEIGHT_BODY
+
+			set_font(ctx, FONT_FAMILY, FONT_SIZE_SMALL)
 			ascent = ctx.font_extents()[0]
-			draw_text_ellipsis(
+			drawn_reply_h = draw_markdown_block(
 				ctx, x_start + REPLY_INDENT, y + ascent,
-				event.reply_to_author.display_name, content_w - REPLY_INDENT, TEXT_MUTED,
+				event.reply_to_body or "", content_w - REPLY_INDENT,
+				MAX_REPLY_LINES, FONT_SIZE_SMALL, LINE_HEIGHT_BODY, TEXT_MUTED,
 			)
-			y += LINE_HEIGHT_BODY
+			y += drawn_reply_h
 
-		set_font(ctx, FONT_FAMILY, FONT_SIZE_SMALL)
-		ascent = ctx.font_extents()[0]
-		drawn_reply_h = draw_markdown_block(
-			ctx, x_start + REPLY_INDENT, y + ascent,
-			event.reply_to_body or "", content_w - REPLY_INDENT,
-			MAX_REPLY_LINES, FONT_SIZE_SMALL, LINE_HEIGHT_BODY, TEXT_MUTED,
-		)
-		y += drawn_reply_h
+			ctx.rectangle(x_start + 2, quote_top + 2, 2.5, max(10.0, y - quote_top - 4))
+			ctx.set_source_rgb(*REPLY_BAR_COLOR)
+			ctx.fill()
 
-		ctx.rectangle(x_start + 2, quote_top + 2, 2.5, max(10.0, y - quote_top - 4))
-		ctx.set_source_rgb(*REPLY_BAR_COLOR)
-		ctx.fill()
-
-		y += 4
-		draw_reply_arrow(ctx, x_start + 3, y, 13, TEXT_PRIMARY)
-		y += 13 + ELEMENT_GAP
+			y += 4
+			draw_reply_arrow(ctx, x_start + 3, y, 13, TEXT_PRIMARY)
+			y += 13 + m.element_gap
+		else:
+			y += m.section_gap
 	else:
-		y += SECTION_GAP
+		y += m.section_gap
 
-	# --- Comment body (up to MAX_COMMENT_LINES, fading cleanly to alpha 0 when longer) ---
-	set_font(ctx, FONT_FAMILY, FONT_SIZE_BODY)
-	ascent = ctx.font_extents()[0]
-	draw_markdown_block(
-		ctx, x_start, y + ascent,
-		event.body, content_w, MAX_COMMENT_LINES,
-		FONT_SIZE_BODY, LINE_HEIGHT_BODY, TEXT_PRIMARY,
-		fade_on_overflow=True,
-	)
+	# --- Comment body (up to MAX_COMMENT_LINES, clamped cleanly above footer with alpha fade) ---
+	avail_body_h = max(0.0, author_y - m.section_gap - y)
+	fit_comment_lines = min(MAX_COMMENT_LINES, max(1 if avail_body_h >= 16 else 0, int(avail_body_h // m.line_height_body)))
+	if fit_comment_lines > 0:
+		set_font(ctx, FONT_FAMILY, FONT_SIZE_BODY)
+		ascent = ctx.font_extents()[0]
+		draw_markdown_block(
+			ctx, x_start, y + ascent,
+			event.body, content_w, fit_comment_lines,
+			FONT_SIZE_BODY, m.line_height_body, TEXT_PRIMARY,
+			fade_on_overflow=True,
+		)
 
 	# --- Author row anchored at bottom ---
-	author_y = height - CARD_PADDING - AVATAR_RENDER_SIZE
-	author_cy = author_y + AVATAR_RENDER_SIZE / 2
 	avatar_surface = avatars.get(event.author.username)
 	draw_avatar(
-		ctx, x_start + AVATAR_RENDER_RADIUS, author_cy,
-		AVATAR_RENDER_RADIUS,
+		ctx, x_start + avatar_r, author_cy,
+		avatar_r,
 		surface=avatar_surface,
 		fallback_letter=event.author.display_name[:1].upper() if event.author.display_name else "?",
 	)
@@ -170,8 +185,8 @@ def render_comment_card(
 	name_baseline = centered_baseline(ctx, author_cy)
 	commented_label = tr.t("cards.comment.commented")
 	commented_w, _ = measure_text(ctx, commented_label)
-	name_x = x_start + AVATAR_RENDER_SIZE + ELEMENT_GAP
-	max_name_w = max(60.0, content_w - AVATAR_RENDER_SIZE - ELEMENT_GAP - commented_w - 8)
+	name_x = x_start + m.avatar_size + m.element_gap
+	max_name_w = max(60.0, content_w - m.avatar_size - m.element_gap - commented_w - 8)
 	drawn_name_w = draw_text_ellipsis(
 		ctx, name_x, name_baseline, event.author.display_name, max_name_w, TEXT_PRIMARY,
 	)

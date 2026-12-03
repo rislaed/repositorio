@@ -32,6 +32,7 @@ from .components import (
 	measure_stat_badges,
 	measure_text,
 	resolve_card_height,
+	resolve_card_metrics,
 	set_font,
 )
 from .diff import draw_commit_diff_block, measure_commit_diff_block
@@ -128,45 +129,62 @@ def _render_single_commit_card(
 	raw_height += CARD_PADDING
 
 	height = resolve_card_height(raw_height, CARD_WIDTH, min_size_mode=min_size_mode)
+	m = resolve_card_metrics(height, raw_height)
 	surface, ctx = create_card(CARD_WIDTH, height, tail_rng=tail_rng, min_size_mode=min_size_mode)
 	draw_accent_bar(ctx, 0, height, accent)
 
-	y = float(CARD_PADDING)
+	y = m.pad_y
 	draw_repo_header(ctx, y, event.repository, right_text=event.branch, right_pill=True)
-	y += HEADER_HEIGHT
+	y += m.header_h
+
+	show_meta = has_meta_line
+	footer_rows_h = float(m.avatar_size) + (m.footer_meta_gap + m.line_height_body if show_meta else 0.0)
+	if show_meta and (y + m.section_gap + LINE_HEIGHT_TITLE + m.section_gap + footer_rows_h + m.pad_y) > height:
+		show_meta = False
+		footer_rows_h = float(m.avatar_size)
+
+	y_footer = max(y + m.section_gap, height - m.pad_y - footer_rows_h)
 
 	# Commit headline + either compact diff preview (when expanded) or commit description (default)
-	y += SECTION_GAP
-	y += draw_card_title(ctx, x_start, y, commit.message, content_w)
+	y += m.section_gap
+	avail_title_h = max(float(LINE_HEIGHT_TITLE), y_footer - m.section_gap - y)
+	title_lines = 1 if avail_title_h < LINE_HEIGHT_TITLE * 2 else MAX_TITLE_LINES
+	y += draw_card_title(ctx, x_start, y, commit.message, content_w, max_lines=title_lines)
 
 	if diff_h > 0:
-		y += SECTION_GAP
-		y += draw_commit_diff_block(ctx, x_start, y, content_w, commit, file_index=diff_file_index)
+		avail_diff_h = y_footer - m.section_gap - (y + m.section_gap)
+		if avail_diff_h > 0:
+			y += m.section_gap
+			y += draw_commit_diff_block(
+				ctx, x_start, y, content_w, commit, file_index=diff_file_index,
+				max_height=(avail_diff_h if height < raw_height else None),
+			)
 	elif desc_h > 0:
-		y += ELEMENT_GAP
-		set_font(ctx, FONT_FAMILY, FONT_SIZE_SMALL)
-		desc_ascent = ctx.font_extents()[0]
-		y += draw_markdown_block(
-			ctx, x_start, y + desc_ascent,
-			commit.description, content_w, MAX_COMMIT_DESC_LINES,
-			FONT_SIZE_SMALL, desc_line_h, TEXT_SECONDARY,
-			fade_on_overflow=True,
-		)
+		avail_desc_h = y_footer - m.section_gap - (y + m.element_gap)
+		fit_desc_lines = min(MAX_COMMIT_DESC_LINES, max(0, int(avail_desc_h // desc_line_h)))
+		if fit_desc_lines > 0:
+			y += m.element_gap
+			set_font(ctx, FONT_FAMILY, FONT_SIZE_SMALL)
+			desc_ascent = ctx.font_extents()[0]
+			y += draw_markdown_block(
+				ctx, x_start, y + desc_ascent,
+				commit.description, content_w, fit_desc_lines,
+				FONT_SIZE_SMALL, desc_line_h, TEXT_SECONDARY,
+				fade_on_overflow=True,
+			)
 
 	# Bottom author row ("pushed" / "force pushed") + commit stats, plus SHA/force transition & PRs underneath
-	footer_rows_h = AVATAR_RENDER_SIZE + (FOOTER_META_GAP + LINE_HEIGHT_BODY if has_meta_line else 0)
-	y_footer = max(y + SECTION_GAP, height - CARD_PADDING - footer_rows_h)
-
 	actor = commit.author
-	avatar_cy = y_footer + AVATAR_RENDER_SIZE / 2
+	avatar_r = m.avatar_size / 2
+	avatar_cy = y_footer + avatar_r
 	draw_avatar(
-		ctx, x_start + AVATAR_RENDER_RADIUS, avatar_cy,
-		AVATAR_RENDER_RADIUS,
+		ctx, x_start + avatar_r, avatar_cy,
+		avatar_r,
 		surface=avatars.get(actor.username),
 		fallback_letter=actor.display_name[:1].upper() if actor.display_name else "?",
 	)
 
-	name_x = x_start + AVATAR_RENDER_SIZE + ELEMENT_GAP
+	name_x = x_start + m.avatar_size + m.element_gap
 	set_font(ctx, FONT_FAMILY, FONT_SIZE_BODY, bold=True)
 	row_baseline = centered_baseline(ctx, avatar_cy)
 
@@ -177,8 +195,8 @@ def _render_single_commit_card(
 	total_del = commit.deletions or event.deletions
 	set_font(ctx, FONT_FAMILY, FONT_SIZE_STAT)
 	stat_w = measure_stat_badges(ctx, total_add, total_del, commit.files_changed, translator=tr)
-	reserved_right = (stat_w + ELEMENT_GAP) if stat_w > 0 else 0
-	max_name_w = max(60.0, content_w - AVATAR_RENDER_SIZE - ELEMENT_GAP - pushed_w - ELEMENT_GAP - reserved_right)
+	reserved_right = (stat_w + m.element_gap) if stat_w > 0 else 0
+	max_name_w = max(60.0, content_w - m.avatar_size - m.element_gap - pushed_w - m.element_gap - reserved_right)
 
 	set_font(ctx, FONT_FAMILY, FONT_SIZE_BODY, bold=True)
 	drawn_name_w = draw_text_ellipsis(ctx, name_x, row_baseline, actor.display_name, max_name_w, TEXT_PRIMARY)
@@ -193,9 +211,9 @@ def _render_single_commit_card(
 			translator=tr,
 		)
 
-	if has_meta_line:
-		meta_y = y_footer + AVATAR_RENDER_SIZE + FOOTER_META_GAP
-		meta_cy = meta_y + LINE_HEIGHT_BODY / 2
+	if show_meta:
+		meta_y = y_footer + m.avatar_size + m.footer_meta_gap
+		meta_cy = meta_y + m.line_height_body / 2
 		cx = x_start
 		if event.forced:
 			cx += _draw_force_transition(ctx, cx, meta_cy, event) + ELEMENT_GAP
@@ -353,54 +371,87 @@ def render_push_card(
 	footer_rows_h = LINE_HEIGHT_BODY + (ELEMENT_GAP + LINE_HEIGHT_BODY if event.forced else 0)
 	raw_height += SECTION_GAP + footer_rows_h + CARD_PADDING
 	height = resolve_card_height(raw_height, CARD_WIDTH, min_size_mode=min_size_mode)
+	m = resolve_card_metrics(height, raw_height)
 
 	surface, ctx = create_card(CARD_WIDTH, height, tail_rng=tail_rng, min_size_mode=min_size_mode)
 	draw_accent_bar(ctx, 0, height, accent)
 
-	y = float(CARD_PADDING)
+	y = m.pad_y
 	draw_repo_header(ctx, y, event.repository, right_text=event.branch, right_pill=True)
-	y += HEADER_HEIGHT
+	y += m.header_h
 
-	if head_commits:
-		y += SECTION_GAP
-		for i, commit in enumerate(head_commits):
-			y += _draw_commit_row(ctx, x_start, col_x, msg_max_w, y, commit, head_heights[i], avatars, tr)
-			if i < len(head_commits) - 1:
-				y += COMMIT_ROW_GAP
+	actual_footer_h = m.line_height_body + (m.element_gap + m.line_height_body if event.forced else 0)
+	footer_y = max(y + m.section_gap, height - m.pad_y - actual_footer_h)
+	avail_rows_h = max(0.0, footer_y - m.section_gap - (y + m.section_gap))
 
-	if skipped_commits:
-		y += COMMIT_ROW_GAP
-		mid_cy = y + LINE_HEIGHT_BODY / 2
-		set_font(ctx, FONT_FAMILY, FONT_SIZE_SMALL, bold=True)
-		mid_baseline = centered_baseline(ctx, mid_cy)
-		draw_text_shadowed(
-			ctx, col_x, mid_baseline,
-			tr.t("cards.push.more_commits", count=len(skipped_commits)),
-			TEXT_SECONDARY,
-		)
+	if height >= raw_height:
+		if head_commits:
+			y += m.section_gap
+			for i, commit in enumerate(head_commits):
+				y += _draw_commit_row(ctx, x_start, col_x, msg_max_w, y, commit, head_heights[i], avatars, tr)
+				if i < len(head_commits) - 1:
+					y += COMMIT_ROW_GAP
 
-		skip_add = sum(c.additions for c in skipped_commits)
-		skip_del = sum(c.deletions for c in skipped_commits)
-		skip_files = sum(c.files_changed for c in skipped_commits)
-		if skip_add > 0 or skip_del > 0 or skip_files > 0:
-			set_font(ctx, FONT_FAMILY, FONT_SIZE_STAT)
-			sw = measure_stat_badges(
-				ctx, additions=skip_add, deletions=skip_del, files=skip_files, translator=tr,
-			)
-			draw_stat_badges(
-				ctx, CARD_WIDTH - CARD_PADDING - sw, centered_baseline(ctx, mid_cy),
-				additions=skip_add, deletions=skip_del, files=skip_files, translator=tr,
+		if skipped_commits:
+			y += COMMIT_ROW_GAP
+			mid_cy = y + m.line_height_body / 2
+			set_font(ctx, FONT_FAMILY, FONT_SIZE_SMALL, bold=True)
+			mid_baseline = centered_baseline(ctx, mid_cy)
+			draw_text_shadowed(
+				ctx, col_x, mid_baseline,
+				tr.t("cards.push.more_commits", count=len(skipped_commits)),
+				TEXT_SECONDARY,
 			)
 
-		y += LINE_HEIGHT_BODY + COMMIT_ROW_GAP
-		for i, commit in enumerate(tail_commits):
-			y += _draw_commit_row(ctx, x_start, col_x, msg_max_w, y, commit, tail_heights[i], avatars, tr)
-			if i < len(tail_commits) - 1:
-				y += COMMIT_ROW_GAP
+			skip_add = sum(c.additions for c in skipped_commits)
+			skip_del = sum(c.deletions for c in skipped_commits)
+			skip_files = sum(c.files_changed for c in skipped_commits)
+			if skip_add > 0 or skip_del > 0 or skip_files > 0:
+				set_font(ctx, FONT_FAMILY, FONT_SIZE_STAT)
+				sw = measure_stat_badges(
+					ctx, additions=skip_add, deletions=skip_del, files=skip_files, translator=tr,
+				)
+				draw_stat_badges(
+					ctx, CARD_WIDTH - CARD_PADDING - sw, centered_baseline(ctx, mid_cy),
+					additions=skip_add, deletions=skip_del, files=skip_files, translator=tr,
+				)
+
+			y += m.line_height_body + COMMIT_ROW_GAP
+			for i, commit in enumerate(tail_commits):
+				y += _draw_commit_row(ctx, x_start, col_x, msg_max_w, y, commit, tail_heights[i], avatars, tr)
+				if i < len(tail_commits) - 1:
+					y += COMMIT_ROW_GAP
+	else:
+		# Fixed card height: render as many leading commits as fit cleanly above summary footer
+		y += m.section_gap
+		drawn_count = 0
+		for commit in event.commits:
+			mh = max(LINE_HEIGHT_BODY, measure_markdown_block(
+				commit.message, msg_max_w, 1 if avail_rows_h < 90 else MAX_TITLE_LINES,
+				FONT_SIZE_BODY, LINE_HEIGHT_BODY,
+			)[0])
+			row_need = max(AVATAR_RENDER_SIZE, LINE_HEIGHT_BODY + 4 + mh)
+			gap_need = COMMIT_ROW_GAP if drawn_count > 0 else 0.0
+			if avail_rows_h < gap_need + row_need and drawn_count > 0:
+				break
+			if avail_rows_h < gap_need + row_need:
+				# Extreme compact (e.g. 4:1): reserve space without overflowing footer
+				break
+			y += gap_need
+			avail_rows_h -= gap_need
+			drawn_h = _draw_commit_row(ctx, x_start, col_x, msg_max_w, y, commit, mh, avatars, tr)
+			y += drawn_h
+			avail_rows_h -= drawn_h
+			drawn_count += 1
+		if drawn_count == 0 and event.commits:
+			# Single ultra-compact fallback row when height == 130px (4:1)
+			c0 = event.commits[0]
+			set_font(ctx, FONT_FAMILY, FONT_SIZE_BODY)
+			row_cy = y + m.line_height_body / 2
+			draw_text_ellipsis(ctx, x_start, centered_baseline(ctx, row_cy), c0.message.splitlines()[0], CARD_WIDTH - CARD_PADDING - x_start, TEXT_PRIMARY)
 
 	# Summary footer (plus force-push warning & SHA transition underneath when forced)
-	footer_y = height - CARD_PADDING - footer_rows_h
-	footer_cy = footer_y + LINE_HEIGHT_BODY / 2
+	footer_cy = footer_y + m.line_height_body / 2
 	set_font(ctx, FONT_FAMILY, FONT_SIZE_SMALL)
 	footer_baseline = centered_baseline(ctx, footer_cy)
 
@@ -423,9 +474,9 @@ def render_push_card(
 		)
 
 	if event.forced:
-		force_y = footer_y + LINE_HEIGHT_BODY + ELEMENT_GAP
+		force_y = footer_y + m.line_height_body + m.element_gap
 		_draw_force_transition(
-			ctx, x_start, force_y + LINE_HEIGHT_BODY / 2, event, label=tr.t("cards.push.force_pushed"),
+			ctx, x_start, force_y + m.line_height_body / 2, event, label=tr.t("cards.push.force_pushed"),
 		)
 
 	return card_to_png(surface)

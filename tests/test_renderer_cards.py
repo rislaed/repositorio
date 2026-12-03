@@ -787,7 +787,7 @@ def test_batch_b_visual_cards_and_gitflow_icons(sample_avatars):
 
 
 def test_card_size_modes_auto_and_constrained(sample_avatars):
-	"""Default 'auto' mode uses tight natural content height; explicit modes enforce their floors."""
+	"""Default 'auto' mode uses tight natural content height; explicit modes enforce exact constant sizes."""
 	from repositorio.renderer.background import min_card_height_for_tail
 
 	compact_ci = CIStatusEvent(
@@ -818,7 +818,75 @@ def test_card_size_modes_auto_and_constrained(sample_avatars):
 		"ci_size_tail.png",
 		min_height=min_card_height_for_tail(CARD_WIDTH),
 	)
+	img_2_1 = _assert_valid_card(
+		render_event(compact_ci, sample_avatars, tail_rng=random.Random(3101), min_size_mode="2:1"),
+		"ci_size_2_1.png",
+		min_height=CARD_WIDTH // 2,
+	)
+	img_16_9 = _assert_valid_card(
+		render_event(compact_ci, sample_avatars, tail_rng=random.Random(3101), min_size_mode="16:9"),
+		"ci_size_16_9.png",
+		min_height=round(CARD_WIDTH * 9 / 16),
+	)
 	assert img_auto.height < img_3_1.height
-	assert img_3_1.height >= CARD_WIDTH // 3
-	assert img_4_1.height >= CARD_WIDTH // 4
-	assert img_tail.height >= min_card_height_for_tail(CARD_WIDTH)
+	assert img_4_1.height == CARD_WIDTH // 4
+	assert img_3_1.height == CARD_WIDTH // 3
+	assert img_tail.height == min_card_height_for_tail(CARD_WIDTH)
+	assert img_2_1.height == CARD_WIDTH // 2
+	assert img_16_9.height == round(CARD_WIDTH * 9 / 16)
+
+	# Tall multi-line Comment card shrinks cleanly to exact constant heights without overflowing
+	tall_comment = CommentEvent(
+		repository="zheka2304/innercore-1.16",
+		platform="gitlab",
+		context_type="pull_request",
+		context_ref="105",
+		context_branch="feature/mouse-support",
+		context_title="Draft: Implemented mouse support for full-keyboard gameplay",
+		author=UserInfo("rislaed", "RislaeD", ""),
+		body="\n".join(f"* Bullet item line number {i} with details" for i in range(1, 10)),
+	)
+	comment_auto = _assert_valid_card(
+		render_event(tall_comment, sample_avatars, tail_rng=random.Random(3102), min_size_mode="auto"),
+		"comment_size_auto.png",
+	)
+	assert comment_auto.height > round(CARD_WIDTH * 9 / 16)
+	for mode, expected_h in (
+		("4:1", CARD_WIDTH // 4),
+		("3:1", CARD_WIDTH // 3),
+		("tail", min_card_height_for_tail(CARD_WIDTH)),
+		("2:1", CARD_WIDTH // 2),
+		("16:9", round(CARD_WIDTH * 9 / 16)),
+	):
+		im = _assert_valid_card(
+			render_event(tall_comment, sample_avatars, tail_rng=random.Random(3102), min_size_mode=mode),
+			f"comment_size_{mode.replace(':', '_')}.png",
+		)
+		assert im.height == expected_h
+
+	# Tall PR with description and multi-commit Push also obey constant height cleanly
+	tall_pr = PullRequestEvent(
+		repository="zheka2304/innercore-1.16",
+		platform="gitlab",
+		action="opened",
+		number=105,
+		title="Draft: Implemented mouse support for full-keyboard gameplay",
+		description="\n".join(f"Paragraph line {i} explaining details." for i in range(1, 9)),
+		author=UserInfo("rislaed", "RislaeD", ""),
+		source_branch="feature/mouse-support",
+		target_branch="master",
+		commits_count=5,
+		files_changed=7,
+		additions=120,
+		deletions=18,
+	)
+	pr_16_9 = _assert_valid_card(
+		render_event(tall_pr, sample_avatars, tail_rng=random.Random(3103), min_size_mode="16:9"),
+		"pr_size_16_9.png",
+	)
+	assert pr_16_9.height == round(CARD_WIDTH * 9 / 16)
+	pr_4_1 = _assert_valid_card(
+		render_event(tall_pr, sample_avatars, tail_rng=random.Random(3103), min_size_mode="4:1"),
+		"pr_size_4_1.png",
+	)
+	assert pr_4_1.height == CARD_WIDTH // 4

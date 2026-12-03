@@ -482,11 +482,53 @@ def draw_commit_diff_block(
 	w: float,
 	commit: CommitInfo,
 	file_index: int = 0,
+	*,
+	max_height: float | None = None,
 ) -> float:
 	"""Draw compact diff snippet + remaining file list fading smoothly to alpha 0."""
 	expanded, preview, remaining = select_commit_diff_layout(commit, file_index=file_index)
 	if expanded is None and not remaining:
 		return 0.0
+
+	if max_height is not None:
+		if max_height < DIFF_HEADER_H:
+			return 0.0
+		if expanded is not None and preview is not None:
+			fixed_chrome = DIFF_HEADER_H + DIFF_HUNK_H + DIFF_BODY_PAD_V
+			if max_height < fixed_chrome + DIFF_LINE_H:
+				# Not enough room for hunk lines; show expanded header + collapsed files cleanly
+				preview = None
+				remaining = ([expanded] + remaining)[:MAX_REMAINING_FILES]
+				expanded = None
+			else:
+				max_dl = max(1, int((max_height - fixed_chrome) // DIFF_LINE_H))
+				if len(preview.lines) > max_dl:
+					preview = DiffHunkPreview(header=preview.header, lines=preview.lines[:max_dl])
+				exp_h = DIFF_HEADER_H + DIFF_HUNK_H + len(preview.lines) * DIFF_LINE_H + DIFF_BODY_PAD_V
+				rem_budget = max_height - exp_h
+				fit_rem = 0
+				used = 0.0
+				for _ in remaining:
+					step = DIFF_HEADER_H + DIFF_FILE_GAP
+					if used + step <= rem_budget:
+						fit_rem += 1
+						used += step
+					else:
+						break
+				remaining = remaining[:fit_rem]
+		else:
+			fit_rem = 0
+			used = 0.0
+			for idx, _ in enumerate(remaining):
+				step = DIFF_HEADER_H + (DIFF_FILE_GAP if idx > 0 else 0.0)
+				if used + step <= max_height:
+					fit_rem += 1
+					used += step
+				else:
+					break
+			remaining = remaining[:fit_rem]
+			if fit_rem == 0:
+				return 0.0
 
 	cur_y = y
 	if expanded is not None and preview is not None:

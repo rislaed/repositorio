@@ -122,6 +122,8 @@ CARD_SIZE_KEYS: dict[str, str] = {
 	"4:1": "bot.cfg_card_size_4_1",
 	"3:1": "bot.cfg_card_size_3_1",
 	"tail": "bot.cfg_card_size_tail",
+	"2:1": "bot.cfg_card_size_2_1",
+	"16:9": "bot.cfg_card_size_16_9",
 }
 
 

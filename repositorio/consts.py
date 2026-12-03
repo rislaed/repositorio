@@ -32,7 +32,7 @@ TAIL_ASSET_PATH = ASSETS_DIR / "zorix_tail.png"
 
 DEFAULT_LANGUAGE = getenv("REPOSITORIO_LANGUAGE", "en")
 
-CARD_SIZE_MODES: tuple[str, ...] = ("auto", "4:1", "3:1", "tail")
+CARD_SIZE_MODES: tuple[str, ...] = ("auto", "4:1", "3:1", "tail", "2:1", "16:9")
 DEFAULT_CARD_SIZE_MODE = "auto"
 
 AVATAR_CACHE_TTL = 86400  # 24 hours

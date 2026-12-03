@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 from collections.abc import Callable
+from dataclasses import dataclass
 import io
 import math
 import random
@@ -48,6 +49,7 @@ from .theme import (
 	FONT_SIZE_STAT,
 	FONT_SIZE_TITLE,
 	HEADER_HEIGHT,
+	LINE_HEIGHT_BODY,
 	LINE_HEIGHT_TITLE,
 	MIN_CARD_HEIGHT,
 	PILL_BORDER_RADIUS,
@@ -57,6 +59,7 @@ from .theme import (
 	PR_BADGE_BG,
 	PR_BADGE_BORDER,
 	PR_BADGE_TEXT,
+	SECTION_GAP,
 	TEXT_MUTED,
 	TEXT_PRIMARY,
 	TEXT_SECONDARY,
@@ -95,6 +98,61 @@ def draw_rounded_rect_path(
 # Card creation / export
 # ---------------------------------------------------------------------------
 
+@dataclass(frozen=True, slots=True)
+class CardLayoutMetrics:
+	"""Vertical spacing and footer sizing adapted when a fixed card height constrains content."""
+	pad_y: float
+	header_h: float
+	section_gap: float
+	element_gap: float
+	footer_meta_gap: float
+	avatar_size: int
+	line_height_body: int
+
+
+def resolve_card_metrics(height: int, raw_height: float) -> CardLayoutMetrics:
+	"""Return compact layout metrics when *height* is tighter than natural *raw_height*."""
+	if height >= raw_height and height > 145:
+		return CardLayoutMetrics(
+			pad_y=float(CARD_PADDING),
+			header_h=float(HEADER_HEIGHT),
+			section_gap=float(SECTION_GAP),
+			element_gap=float(ELEMENT_GAP),
+			footer_meta_gap=8.0,
+			avatar_size=AVATAR_RENDER_SIZE,
+			line_height_body=LINE_HEIGHT_BODY,
+		)
+	if height <= 145:
+		return CardLayoutMetrics(
+			pad_y=10.0,
+			header_h=28.0,
+			section_gap=6.0,
+			element_gap=6.0,
+			footer_meta_gap=4.0,
+			avatar_size=28,
+			line_height_body=20,
+		)
+	if height <= 185:
+		return CardLayoutMetrics(
+			pad_y=14.0,
+			header_h=28.0,
+			section_gap=8.0,
+			element_gap=6.0,
+			footer_meta_gap=4.0,
+			avatar_size=34,
+			line_height_body=22,
+		)
+	return CardLayoutMetrics(
+		pad_y=float(CARD_PADDING),
+		header_h=float(HEADER_HEIGHT),
+		section_gap=float(SECTION_GAP),
+		element_gap=float(ELEMENT_GAP),
+		footer_meta_gap=8.0,
+		avatar_size=AVATAR_RENDER_SIZE,
+		line_height_body=LINE_HEIGHT_BODY,
+	)
+
+
 def resolve_card_height(
 	raw_height: int | float,
 	width: int = CARD_WIDTH,
@@ -102,18 +160,19 @@ def resolve_card_height(
 	draw_tail: bool = True,
 	min_size_mode: str = "auto",
 ) -> int:
-	"""Compute card height with configurable minimum size constraint (`auto`, `4:1`, `3:1`, `tail`)."""
+	"""Compute card height: dynamic in ``auto`` mode, or exact fixed dimensions otherwise."""
 	content_h = max(1, int(math.ceil(raw_height)))
 	mode = (min_size_mode or "auto").strip().lower()
 	if mode == "4:1":
-		return max(content_h, width // 4)
+		return max(1, width // 4)
 	if mode == "3:1":
-		return max(content_h, width // 3)
+		return max(1, width // 3)
 	if mode == "2:1":
-		return max(content_h, width // 2)
+		return max(1, width // 2)
+	if mode == "16:9":
+		return max(1, round(width * 9 / 16))
 	if mode == "tail":
-		floor_h = min_card_height_for_tail(width) if draw_tail else MIN_CARD_HEIGHT
-		return max(content_h, floor_h)
+		return min_card_height_for_tail(width) if draw_tail else MIN_CARD_HEIGHT
 	return content_h
 
 

@@ -17,6 +17,7 @@ from .components import (
 	draw_text_ellipsis,
 	draw_text_shadowed,
 	resolve_card_height,
+	resolve_card_metrics,
 	set_font,
 )
 from .theme import (
@@ -71,6 +72,7 @@ def render_ci_status_card(
 		+ CARD_PADDING
 	)
 	height = resolve_card_height(raw_height, CARD_WIDTH, min_size_mode=min_size_mode)
+	m = resolve_card_metrics(height, raw_height)
 
 	# ------------------------------------------------------------------
 	# Surface
@@ -78,24 +80,24 @@ def render_ci_status_card(
 	surface, ctx = create_card(CARD_WIDTH, height, tail_rng=tail_rng, min_size_mode=min_size_mode)
 	draw_accent_bar(ctx, 0, height, accent)
 
-	y = float(CARD_PADDING)
+	y = m.pad_y
 
 	# --- Header ---
 	draw_context_header(
 		ctx, y, event.repository,
 		event.context_type, event.context_ref, event.branch, accent,
 	)
-	y += HEADER_HEIGHT
+	y += m.header_h
 
 	# --- Status row ---
-	y += SECTION_GAP
+	y += m.section_gap
 	indicator_cy = y + row_h / 2
 	indicator_cx = x_start + STATUS_INDICATOR_RADIUS
 
 	state_map = {"success": True, "failure": False, "pending": None, "canceled": "canceled"}
 	draw_check_circle(ctx, indicator_cx, indicator_cy, STATUS_INDICATOR_RADIUS, state_map.get(event.status))
 
-	name_x = indicator_cx + STATUS_INDICATOR_RADIUS + ELEMENT_GAP + 2
+	name_x = indicator_cx + STATUS_INDICATOR_RADIUS + m.element_gap + 2
 	set_font(ctx, FONT_FAMILY, FONT_SIZE_TITLE)
 	name_baseline = centered_baseline(ctx, indicator_cy)
 	draw_text_ellipsis(
@@ -104,8 +106,8 @@ def render_ci_status_card(
 	)
 
 	# --- Status / duration footer anchored at bottom ---
-	footer_y = height - CARD_PADDING - LINE_HEIGHT_BODY
-	footer_cy = footer_y + LINE_HEIGHT_BODY / 2
+	footer_y = height - m.pad_y - m.line_height_body
+	footer_cy = footer_y + m.line_height_body / 2
 	set_font(ctx, FONT_FAMILY, FONT_SIZE_SMALL)
 
 	status_key_map = {

@@ -1948,7 +1948,19 @@ async def test_telegram_link_preview_mode_and_opengraph_routes(tmp_path):
 			png_resp = await client.get(f"/p/{token}.png")
 			assert png_resp.status == 200
 			assert png_resp.content_type == "image/png"
-			assert (await png_resp.read()).startswith(b"\x89PNG\r\n\x1a\n")
+			png_raw = await png_resp.read()
+			assert png_raw.startswith(b"\x89PNG\r\n\x1a\n")
+			from PIL import Image
+			import io
+			with Image.open(io.BytesIO(png_raw)) as og_img:
+				assert og_img.size[0] >= 1040
+				assert og_img.size[1] >= 260
+				assert f'property="og:image:width" content="{og_img.size[0]}"' in og_html
+				assert f'property="og:image:height" content="{og_img.size[1]}"' in og_html
+
+			robots_resp = await client.get("/robots.txt")
+			assert robots_resp.status == 200
+			assert "Allow: /" in await robots_resp.text()
 
 			missing_resp = await client.get("/p/does-not-exist")
 			assert missing_resp.status == 404
@@ -2503,8 +2515,9 @@ async def test_forum_topics_delivery_modes_and_chat_titles(tmp_path):
 		assert "<b>rislaed/app</b>" in text_call["text"]
 		assert text_call.get("reply_markup") is None
 		assert "<i>" not in text_call["text"]
-		assert '<a href="https://github.com/rislaed/app/tree/main"><code>main</code></a>' in text_call["text"]
-		assert '<a href="https://github.com/rislaed/app/commit/3333444455556666"><code>33334444</code></a>' in text_call["text"]
+		assert '<a href="https://github.com/rislaed/app/tree/main">main</a>' in text_call["text"]
+		assert '<a href="https://github.com/rislaed/app/commit/3333444455556666">33334444</a>' in text_call["text"]
+		assert "<code>" not in text_call["text"]  # No nested <code> inside <a>
 
 		from repositorio.transports import build_event_text_message
 		from repositorio.i18n import get_translator
@@ -2532,8 +2545,8 @@ async def test_forum_topics_delivery_modes_and_chat_titles(tmp_path):
 		):
 			rendered_txt = build_event_text_message(sample_ev, tr_ru)
 			assert "<i>" not in rendered_txt
-			assert "<code>" in rendered_txt and f"<a href=" in rendered_txt
-			assert "<code>" not in rendered_txt or "<a href=" in rendered_txt
+			assert "<code>" not in rendered_txt
+			assert "<a href=" in rendered_txt
 
 		preview_call = next(p for k, p in sent_calls if k == "text" and p["chat_id"] == -100557)
 		assert preview_call.get("link_preview_options") is not None

@@ -71,6 +71,7 @@ def create_webhook_app(
 		app.router.add_post(adapter.hook_path, _make_webhook_handler(adapter))
 	app.router.add_get("/p/{token}.png", handle_preview_image)
 	app.router.add_get("/p/{token}", handle_preview_page)
+	app.router.add_get("/robots.txt", handle_robots)
 	app.router.add_get("/health", handle_health)
 	return app
 
@@ -80,6 +81,10 @@ def _make_webhook_handler(adapter: PlatformAdapter):
 		return await handle_webhook(request, adapter)
 
 	return _handler
+
+
+async def handle_robots(request: web.Request) -> web.Response:
+	return web.Response(text="User-agent: *\nAllow: /\n", content_type="text/plain")
 
 
 async def handle_health(request: web.Request) -> web.Response:

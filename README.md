@@ -68,10 +68,17 @@ docker compose up -d --build
 
 ### Обратный прокси (Nginx)
 
-Для приёма вебхуков и корректного отображения режима «Превью ссылки» (`link_preview`, OpenGraph `/p/<token>`) reverse-proxy должен проксировать на `:8420` не только `/github/hook` и `/gitlab/hook`, но и `/p/` с `/health`:
+Для приёма вебхуков и корректного отображения режима «Превью ссылки» (`link_preview`, OpenGraph `/p/<token>`) reverse-proxy должен проксировать на `:8420` маршруты `/github/hook`, `/gitlab/hook`, `/p/`, `/robots.txt` и `/health`:
 
 ```nginx
-location ~ ^/(github/hook|gitlab/hook|p/|health$) {
+location ~ ^/(github/hook|gitlab/hook|robots\.txt|health)$ {
+    proxy_pass http://127.0.0.1:8420;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+}
+
+location ^~ /p/ {
     proxy_pass http://127.0.0.1:8420;
     proxy_set_header Host $host;
     proxy_set_header X-Forwarded-Proto $scheme;
@@ -79,7 +86,7 @@ location ~ ^/(github/hook|gitlab/hook|p/|health$) {
 }
 ```
 
-Если `/p/` не проксируется на сервис, Telegram-бот краулер (`TelegramBot`) получит страницу домена по умолчанию вместо OpenGraph-карточки события.
+Если `/p/` или `/robots.txt` блокируются (`return 403`), краулер Telegram (`TelegramBot`) не сможет загрузить OpenGraph-карточку события.
 
 ---
 

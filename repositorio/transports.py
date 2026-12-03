@@ -476,6 +476,29 @@ class PreviewEntry:
 	created_at: float
 
 
+def prepare_opengraph_image(image_bytes: bytes) -> bytes:
+	"""Upscale sub-1040px OpenGraph preview PNG cleanly (2x LANCZOS, no padding/bars)."""
+	try:
+		with Image.open(io.BytesIO(image_bytes)) as src:
+			w, h = src.size
+			if w <= 0 or h <= 0:
+				return image_bytes
+			rgb = src.convert("RGB")
+			if w < 1040:
+				scale = 2.0 if w * 2 <= 1200 else 1040.0 / w
+				w2 = max(1, int(round(w * scale)))
+				h2 = max(1, int(round(h * scale)))
+				rgb = rgb.resize((w2, h2), Image.Resampling.LANCZOS)
+
+			if rgb.size == src.size and src.mode == "RGB":
+				return image_bytes
+			out = io.BytesIO()
+			rgb.save(out, format="PNG", optimize=True)
+			return out.getvalue()
+	except Exception:
+		return image_bytes
+
+
 class PreviewStore:
 	"""Bounded TTL cache (+ optional SQLite backing) for Telegram link_preview PNGs."""
 
@@ -505,10 +528,11 @@ class PreviewStore:
 		while len(self._entries) >= self._max_size:
 			self._entries.popitem(last=False)
 
+		prepared = prepare_opengraph_image(image_bytes)
 		token = secrets.token_urlsafe(9)
 		self._entries[token] = PreviewEntry(
 			token=token,
-			image_bytes=image_bytes,
+			image_bytes=prepared,
 			title=title,
 			description=description,
 			target_url=target_url,
@@ -526,8 +550,10 @@ class PreviewStore:
 	) -> str:
 		token = self.put(image_bytes, title=title, description=description, target_url=target_url)
 		if self._db is not None:
+			entry = self._entries.get(token)
+			stored_bytes = entry.image_bytes if entry is not None else image_bytes
 			try:
-				await self._db.save_preview_entry(token, image_bytes, title, description, target_url)
+				await self._db.save_preview_entry(token, stored_bytes, title, description, target_url)
 			except Exception:
 				log.debug("Failed to persist preview entry %s", token, exc_info=True)
 		return token
@@ -694,9 +720,9 @@ def resolve_disable_notification(silent_mode: str, event: RepositoryEvent, *, ha
 
 
 def build_link_preview_message(preview_url: str, *, mentions: list[str] | tuple[str, ...] = ()) -> tuple[str, LinkPreviewOptions]:
-	"""Build zero-text (or ping-annotated) message + large Telegram LinkPreviewOptions."""
+	"""Build zero-text (or ping-annotated) HTML anchor + large Telegram LinkPreviewOptions."""
 	ping_tail = f"\n🔔 {' '.join(escape(m) for m in mentions)}" if mentions else ""
-	text = f"&#8288;{ping_tail}"
+	text = f'<a href="{escape(preview_url)}">&#8288;</a>{ping_tail}'
 	options = LinkPreviewOptions(
 		is_disabled=False,
 		url=preview_url,
@@ -706,10 +732,10 @@ def build_link_preview_message(preview_url: str, *, mentions: list[str] | tuple[
 	return text, options
 
 
-def _code_link(text: str, href: str) -> str:
-	"""Format an HTML monospace code span wrapped in a hyperlink when a target URL exists."""
-	code = f"<code>{escape(text)}</code>"
-	return f'<a href="{escape(href)}">{code}</a>' if href else code
+def _link_or_code(text: str, href: str) -> str:
+	"""Format a clickable hyperlink when *href* is set (Telegram drops links nested with `<code>`)."""
+	esc = escape(text)
+	return f'<a href="{escape(href)}">{esc}</a>' if href else f"<code>{esc}</code>"
 
 
 def build_event_text_message(
@@ -727,7 +753,7 @@ def build_event_text_message(
 
 	if isinstance(event, PushEvent):
 		branch_url = _branch_url(base, is_gl, event.branch) if base and event.branch else ""
-		branch_part = f" · {_code_link(event.branch, branch_url)}" if event.branch else ""
+		branch_part = f" · {_link_or_code(event.branch, branch_url)}" if event.branch else ""
 		lines.append(f"📦 <b>{repo_esc}</b>{branch_part}")
 		action = tr.t("cards.push.force_pushed" if event.forced else "cards.push.pushed")
 		if len(event.commits) == 1:
@@ -735,7 +761,7 @@ def build_event_text_message(
 			raw_sha = c.sha or event.after_sha
 			sha8 = raw_sha[:8]
 			commit_url = url or (_commit_url(base, is_gl, raw_sha) if base and _is_real_sha(raw_sha) else "")
-			sha_badge = _code_link(sha8, commit_url if _is_real_sha(raw_sha) else "")
+			sha_badge = _link_or_code(sha8, commit_url if _is_real_sha(raw_sha) else "")
 			headline = escape(c.message or sha8)
 			if url:
 				lines.append(f'<a href="{escape(url)}">{headline}</a> ({sha_badge})')
@@ -746,7 +772,7 @@ def build_event_text_message(
 			lines.append(f"{escape(event.sender.display_name)} {escape(action)} · {tr.plural('commit', len(event.commits))}")
 			for c in event.commits[:5]:
 				c_url = _commit_url(base, is_gl, c.sha) if base and _is_real_sha(c.sha) else url
-				lines.append(f"• {_code_link(c.sha[:8], c_url)} {escape(c.message)}")
+				lines.append(f"• {_link_or_code(c.sha[:8], c_url)} {escape(c.message)}")
 			if len(event.commits) > 5:
 				lines.append(tr.t("cards.push.more_commits", count=len(event.commits) - 5))
 	elif isinstance(event, PullRequestEvent):
@@ -755,7 +781,7 @@ def build_event_text_message(
 		src_url = _branch_url(base, is_gl, event.source_branch) if base and event.source_branch else ""
 		dst_url = _branch_url(base, is_gl, event.target_branch) if base and event.target_branch else ""
 		lines.append(
-			f"🔀 <b>{repo_esc}</b> · {_code_link(event.source_branch, src_url)} → {_code_link(event.target_branch, dst_url)}"
+			f"🔀 <b>{repo_esc}</b> · {_link_or_code(event.source_branch, src_url)} → {_link_or_code(event.target_branch, dst_url)}"
 		)
 		title_esc = escape(event.title)
 		link_txt = f'<a href="{escape(url)}">#{event.number} {title_esc}</a>' if url else f"#{event.number} {title_esc}"
@@ -768,8 +794,8 @@ def build_event_text_message(
 			else url
 		)
 		br_url = _branch_url(base, is_gl, event.context_branch) if base and event.context_branch else ""
-		br = f" · {_code_link(event.context_branch, br_url)}" if event.context_branch else ""
-		lines.append(f"💬 <b>{repo_esc}</b> · {_code_link(ctx_ref, ctx_url)}{br}")
+		br = f" · {_link_or_code(event.context_branch, br_url)}" if event.context_branch else ""
+		lines.append(f"💬 <b>{repo_esc}</b> · {_link_or_code(ctx_ref, ctx_url)}{br}")
 		if event.context_title:
 			ctx_title_esc = escape(event.context_title)
 			title_href = url or ctx_url
@@ -778,7 +804,7 @@ def build_event_text_message(
 		lines.append(f"<b>{escape(event.author.display_name)}:</b> {snippet}")
 	elif isinstance(event, ReleaseEvent):
 		rel_lbl = tr.t("cards.release.prerelease" if event.prerelease else "cards.release.released")
-		lines.append(f"🚀 <b>{repo_esc}</b> · {_code_link(event.tag, url)}")
+		lines.append(f"🚀 <b>{repo_esc}</b> · {_link_or_code(event.tag, url)}")
 		title_esc = escape(event.name or event.tag)
 		title_part = f'<a href="{escape(url)}">{title_esc}</a>' if url else title_esc
 		lines.append(f"{title_part} — {escape(event.author.display_name)} {escape(rel_lbl)}")
@@ -787,7 +813,7 @@ def build_event_text_message(
 		status_txt = tr.t(f"cards.ci.{s_map.get(event.status, 'running')}")
 		icon = {"success": "✅", "failure": "❌", "canceled": "⏹", "pending": "⏳"}.get(event.status, "⏳")
 		br_url = _branch_url(base, is_gl, event.branch) if base and event.branch else ""
-		br = f" · {_code_link(event.branch, br_url)}" if event.branch else ""
+		br = f" · {_link_or_code(event.branch, br_url)}" if event.branch else ""
 		ctx_part = ""
 		if event.context_ref:
 			ref_lbl = f"#{event.context_ref}" if event.context_type == "pull_request" else event.context_ref[:8]
@@ -796,7 +822,7 @@ def build_event_text_message(
 				if base
 				else ""
 			)
-			ctx_part = f" · {_code_link(ref_lbl, ref_url)}"
+			ctx_part = f" · {_link_or_code(ref_lbl, ref_url)}"
 		lines.append(f"{icon} <b>{repo_esc}</b>{br}{ctx_part}")
 		pipe_part = f'<a href="{escape(url)}">{escape(event.pipeline_name)}</a>' if url else escape(event.pipeline_name)
 		lines.append(f"{pipe_part} — {escape(status_txt)}")

@@ -11,6 +11,8 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from ..consts import WEBHOOK_BASE_URL
 from ..database import Database, Repository
+from ..github.enrich import is_github_organization
+from ..gitlab.enrich import is_gitlab_group
 from ..i18n import Translator
 from ..platforms import PLATFORMS, get_platform
 
@@ -294,7 +296,7 @@ def _render_owner_repos_page(
 			cb = f"{cb_prefix}:tog:{repo.id}:{owner_idx}:{page}"
 		else:
 			if bound_repo_ids is not None:
-				icon = "✅ " if repo.id in bound_repo_ids else "⬜ "
+				icon = "🔗 " if repo.id in bound_repo_ids else ""
 			else:
 				icon = format_repo_status_icon(repo)
 			cb = single_repo_cb_fn(repo)
@@ -305,6 +307,7 @@ def _render_owner_repos_page(
 	if total_pages > 1:
 		rows.append(_nav_row(f"{cb_prefix}:pg:{owner_idx}", page, total_pages))
 
+	all_here_selected = bool(owner_repos) and {r.id for r in owner_repos} <= state.selected_repo_ids
 	rows.extend(
 		_action_rows(
 			state=state,
@@ -316,6 +319,7 @@ def _render_owner_repos_page(
 			extra_mode_btn=extra_mode_btn if not multi_owner else None,
 			footer_extra_btn=footer_extra_btn if not multi_owner else None,
 			show_all_toggle=True,
+			all_here_selected=all_here_selected,
 		)
 	)
 	return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
@@ -342,6 +346,7 @@ def _action_rows(
 	extra_mode_btn: tuple[str, str] | None = None,
 	footer_extra_btn: tuple[str, str] | None = None,
 	show_all_toggle: bool = False,
+	all_here_selected: bool = False,
 ) -> list[list[InlineKeyboardButton]]:
 	rows: list[list[InlineKeyboardButton]] = []
 	if state.multi_mode:
@@ -351,17 +356,14 @@ def _action_rows(
 					text=tr.t("bot.browser_btn_configure", count=len(state.selected_repo_ids)),
 					callback_data=f"{cb_prefix}:go",
 				),
-				InlineKeyboardButton(
-					text=tr.t("bot.browser_btn_clear_sel"),
-					callback_data=f"{cb_prefix}:clr:{owner_idx}:{state.page}",
-				),
 			])
 
 		nav_row: list[InlineKeyboardButton] = []
 		if show_all_toggle:
+			all_key = "bot.browser_btn_none_here" if all_here_selected else "bot.browser_btn_all_here"
 			nav_row.append(
 				InlineKeyboardButton(
-					text=tr.t("bot.browser_btn_all_here"),
+					text=tr.t(all_key),
 					callback_data=f"{cb_prefix}:all:{owner_idx}:{state.page}",
 				)
 			)
@@ -376,18 +378,21 @@ def _action_rows(
 		rows.append(nav_row)
 		return rows
 
-	mode_row = [
-		InlineKeyboardButton(
-			text=tr.t("bot.browser_btn_multi_on"),
-			callback_data=f"{cb_prefix}:ms:{owner_idx}:{state.page}",
-		)
-	]
-	if extra_mode_btn:
-		mode_row.append(InlineKeyboardButton(text=extra_mode_btn[0], callback_data=extra_mode_btn[1]))
-	elif add_btn:
-		mode_row.append(InlineKeyboardButton(text=add_btn[0], callback_data=add_btn[1]))
-	rows.append(mode_row)
+	mode_btn = InlineKeyboardButton(
+		text=tr.t("bot.browser_btn_multi_on"),
+		callback_data=f"{cb_prefix}:ms:{owner_idx}:{state.page}",
+	)
+	secondary = extra_mode_btn or add_btn
+	if secondary is None:
+		single_row = [mode_btn]
+		if footer_extra_btn:
+			single_row.append(InlineKeyboardButton(text=footer_extra_btn[0], callback_data=footer_extra_btn[1]))
+		if back_cb:
+			single_row.append(InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data=back_cb))
+		rows.append(single_row)
+		return rows
 
+	rows.append([mode_btn, InlineKeyboardButton(text=secondary[0], callback_data=secondary[1])])
 	footer_row: list[InlineKeyboardButton] = []
 	if footer_extra_btn:
 		footer_row.append(InlineKeyboardButton(text=footer_extra_btn[0], callback_data=footer_extra_btn[1]))
@@ -521,10 +526,10 @@ def build_remote_add_view(
 		_, short_name = split_repo_owner(fn)
 		is_added = (plat.lower(), fn.lower()) in existing_set
 		if state.multi_mode:
-			icon = "✅ " if is_added else ("💠 " if item_idx in state.selected_remote_indices else "⬜ ")
+			icon = "🔗 " if is_added else ("✅ " if item_idx in state.selected_remote_indices else "⬜ ")
 			cb = f"cfg:add:tog:{item_idx}:{state.owner_idx}:{page}"
 		else:
-			icon = "✅ " if is_added else ("🦊 " if plat == "gitlab" else "🐙 ")
+			icon = "🔗 " if is_added else ("🦊 " if plat == "gitlab" else "🐙 ")
 			cb = f"cfg:add:one:{item_idx}:{state.owner_idx}:{page}"
 		btns.append(InlineKeyboardButton(text=f"{icon}{short_name}", callback_data=cb))
 	for i in range(0, len(btns), 2):
@@ -537,6 +542,10 @@ def build_remote_add_view(
 	org_target = f"{owner_name}/*"
 	org_btns: list[InlineKeyboardButton] = []
 	for plat in owner_platforms:
+		if plat == "github" and is_github_organization(owner_name) is False:
+			continue
+		if plat == "gitlab" and is_gitlab_group(owner_name) is False:
+			continue
 		if (plat.lower(), org_target.lower()) not in existing_set:
 			icon = "🦊 " if plat == "gitlab" else "🐙 "
 			prefix_lbl = f"{icon}" if len(owner_platforms) > 1 else ""
@@ -550,9 +559,12 @@ def build_remote_add_view(
 		rows.append(org_btns)
 
 	if state.multi_mode:
+		unadded_indices = {idx for idx, plat, fn in owner_items if (plat.lower(), fn.lower()) not in existing_set}
+		all_unadded_sel = bool(unadded_indices) and unadded_indices <= state.selected_remote_indices
+		all_key = "bot.browser_btn_none_here" if all_unadded_sel else "bot.browser_btn_all_here"
 		batch_row = [
 			InlineKeyboardButton(
-				text=tr.t("bot.browser_btn_all_here"),
+				text=tr.t(all_key),
 				callback_data=f"cfg:add:all:{state.owner_idx}:{page}",
 			)
 		]

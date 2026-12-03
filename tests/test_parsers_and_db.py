@@ -3392,6 +3392,7 @@ async def test_compact_ui_layouts_and_repo_delete_flow(tmp_path):
 		assert not any(b.text.startswith("✅ ") for r in repos_rows for b in r)
 		assert [b.callback_data for b in repos_rows[-2]] == ["cfg:rb:ms:0:0", "cfg:manual:open"]
 		assert [b.callback_data for b in repos_rows[-1]] == ["cfg:add:open", "cfg:home"]
+		assert repos_rows[-1][0].text.startswith("📥 ")
 
 		# 2. Repo detail: no "⚙️ ", no Edit all, compact 3-row footer including Delete
 		repo = await db.get_repository_by_id(repo_id)
@@ -3402,28 +3403,59 @@ async def test_compact_ui_layouts_and_repo_delete_flow(tmp_path):
 		assert not any("repo_batch" in (b.callback_data or "") for r in repo_rows for b in r)
 		assert [b.callback_data for b in repo_rows[-3]] == [f"cfg:bind_here:{repo_id}", f"cfg:bm:repo:{repo_id}"]
 		assert [b.callback_data for b in repo_rows[-2]] == [f"cfg:grpnew:{repo_id}", f"cfg:hookinfo:{repo_id}"]
-		assert [b.callback_data for b in repo_rows[-1]] == [f"cfg:test:{repo_id}", f"cfg:repodelask:{repo_id}", "cfg:repos"]
+		assert [b.callback_data for b in repo_rows[-1]] == [f"cfg:repodelask:{repo_id}", f"cfg:test:{repo_id}", "cfg:repos"]
 
-		# 3. Single binding: diff+btns+card_size on 1 row, notify+lang on 1 row, test+unbind+back on 1 row
+		# 3. Single binding: [Events|Branches], [Users|Paths], [Topic|Configure], [Unbind|Test|Back] + 2-col options submenu
 		_, sub = await db.get_subscription_by_id(sub_id)
 		for tr in (tr_ru, tr_en):
-			_, sub_markup = filters_ui.build_binding_detail_view(repo, sub, tr, prefix="cfg")
+			sub_text, sub_markup = filters_ui.build_binding_detail_view(repo, sub, tr, prefix="cfg")
 			sub_rows = sub_markup.inline_keyboard
-			assert [b.callback_data for b in sub_rows[-3]] == [f"cfg:diff:{sub_id}", f"cfg:btns:{sub_id}", f"cfg:csz:{sub_id}"]
-			assert [b.callback_data for b in sub_rows[-2]] == [f"cfg:sil:{sub_id}", f"cfg:lng:{sub_id}"]
-			assert [b.callback_data for b in sub_rows[-1]] == [f"cfg:subtest:{sub_id}", f"cfg:delask:{sub_id}", f"cfg:repo:{repo_id}"]
+			assert "Min size:" not in sub_text and "Мин. размер:" not in sub_text
+			assert [b.callback_data for b in sub_rows[0]] == [f"cfg:evs:{sub_id}", f"cfg:brs:{sub_id}:0"]
+			assert [b.callback_data for b in sub_rows[1]] == [f"cfg:usrs:{sub_id}:0", f"cfg:pts:{sub_id}:0"]
+			assert [b.callback_data for b in sub_rows[2]] == [f"cfg:thr:{sub_id}", f"cfg:opts:{sub_id}"]
+			assert [b.callback_data for b in sub_rows[3]] == [f"cfg:delask:{sub_id}", f"cfg:subtest:{sub_id}", f"cfg:repo:{repo_id}"]
 
-		# 4. Groups & Usermap footers combine primary creation button + Back
+			_, ev_markup = filters_ui.build_binding_events_view(repo, sub, tr, prefix="cfg")
+			assert [b.callback_data for b in ev_markup.inline_keyboard[-1]] == [f"cfg:sub:{sub_id}"]
+
+			opts_text, opts_markup = filters_ui.build_binding_options_view(repo, sub, tr, prefix="cfg")
+			assert "\n" not in opts_text
+			opt_rows = opts_markup.inline_keyboard
+			assert [b.callback_data for b in opt_rows[0]] == [f"cfg:fmt:{sub_id}", f"cfg:csz:{sub_id}"]
+			assert [b.callback_data for b in opt_rows[1]] == [f"cfg:diff:{sub_id}", f"cfg:btns:{sub_id}"]
+			assert [b.callback_data for b in opt_rows[2]] == [f"cfg:sil:{sub_id}", f"cfg:lng:{sub_id}"]
+			assert [b.callback_data for b in opt_rows[3]] == [f"cfg:sub:{sub_id}"]
+			assert all(len(r) == 2 for r in opt_rows[:3])
+			assert ":" in opt_rows[0][0].text and ":" in opt_rows[0][1].text
+			assert ":" in opt_rows[1][0].text and ":" in opt_rows[1][1].text
+			assert ":" in opt_rows[2][0].text and ":" in opt_rows[2][1].text
+
+		# 4. Groups, Group Detail (1-row [Multi | Unlink | Back] and 🔗 instead of ✅) & Usermap
+		await db.upsert_linked_group(-100123456, "Main Chat", "supergroup")
 		_, grp_markup = await settings_cmd.build_groups_menu_view(db, tr_ru)
 		assert [b.callback_data for b in grp_markup.inline_keyboard[-1]] == ["cfg:grpnew", "cfg:home"]
+		_, grp_detail_markup = await settings_cmd.build_group_detail_view(db, -100123456, tr_en, dm_chat_id=10, user_id=2085149796)
+		assert grp_detail_markup is not None
+		gd_rows = grp_detail_markup.inline_keyboard
+		assert any(b.text == "🔗 repositorio" for r in gd_rows for b in r)
+		assert not any(b.text.startswith("✅ ") for r in gd_rows for b in r)
+		assert [b.callback_data for b in gd_rows[-1]] == ["cfg:grb:ms:0:0", "cfg:grp_unlink:-100123456", "cfg:groups"]
 		_, map_markup = await settings_cmd.build_usermap_view(db, tr_ru)
 		assert [b.callback_data for b in map_markup.inline_keyboard[-1]] == ["cfg:umap:in", "cfg:home"]
 
-		# 5. Multi-binding selection places All + Back on footer (and Clear when selected)
+		# 5. Multi-binding selection switches All -> None without spawning an extra Clear button
 		_, bm_markup = await settings_cmd.build_bindings_multiselect_view(db, tr_ru, chat_id=10, user_id=2085149796)
 		bm_rows = bm_markup.inline_keyboard
 		assert any(b.text.startswith("⬜ ") for r in bm_rows for b in r)
 		assert [b.callback_data for b in bm_rows[-1]] == ["cfg:bm:all:0", "cfg:home"]
+		assert bm_rows[-1][0].text == tr_ru.t("bot.browser_btn_all_here")
+
+		bm_state = settings_cmd.get_browser_state(10, 2085149796, "cfg_bms")
+		bm_state.selected_repo_ids.add(sub_id)
+		_, bm_sel_markup = await settings_cmd.build_bindings_multiselect_view(db, tr_ru, chat_id=10, user_id=2085149796)
+		assert [b.callback_data for b in bm_sel_markup.inline_keyboard[-1]] == ["cfg:bm:all:0", "cfg:home"]
+		assert bm_sel_markup.inline_keyboard[-1][0].text == tr_ru.t("bot.browser_btn_none_here")
 
 		# 6. Delete repo confirmation & confirm callback removes repo from DB
 		edits = []
@@ -3473,6 +3505,9 @@ async def test_dm_forward_and_group_del_message_removal(tmp_path):
 	grp_replies: list[str] = []
 
 	class FakeBot:
+		async def get_me(self):
+			return SimpleNamespace(username="repositorio_bot")
+
 		async def delete_message(self, chat_id: int, message_id: int):
 			deleted_calls.append((chat_id, message_id))
 
@@ -3534,12 +3569,13 @@ async def test_dm_forward_and_group_del_message_removal(tmp_path):
 		await settings_cmd.msg_dm_delete_forwarded(FakeLinkMsg())
 		assert (-100888999, 321) in deleted_calls
 
-		# 4. /del reply in group removes target message
+		# 4. /del and @bot /del replies in group remove target message
 		class FakeGroupDelMsg:
 			chat = SimpleNamespace(id=-100555, type=ChatType.SUPERGROUP)
 			from_user = SimpleNamespace(id=2085149796, language_code="en")
 			reply_to_message = SimpleNamespace(message_id=654)
 			message_id = 655
+			text = "/del"
 			bot = FakeBot()
 
 			async def answer(self, text: str, **kwargs):
@@ -3548,6 +3584,22 @@ async def test_dm_forward_and_group_del_message_removal(tmp_path):
 		await group_cmd.cmd_group_delete_reply(FakeGroupDelMsg())
 		assert (-100555, 654) in deleted_calls
 		assert (-100555, 655) in deleted_calls
+
+		class FakeGroupPingDelMsg:
+			chat = SimpleNamespace(id=-100555, type=ChatType.SUPERGROUP)
+			from_user = SimpleNamespace(id=2085149796, language_code="en")
+			reply_to_message = SimpleNamespace(message_id=656)
+			message_id = 657
+			text = "@repositorio_bot /del"
+			bot = FakeBot()
+
+			async def answer(self, text: str, **kwargs):
+				grp_replies.append(text)
+
+		assert group_cmd._MENTION_DEL_RE.search(FakeGroupPingDelMsg.text) is not None
+		await group_cmd.cmd_group_delete_reply(FakeGroupPingDelMsg())
+		assert (-100555, 656) in deleted_calls
+		assert (-100555, 657) in deleted_calls
 	finally:
 		settings_cmd.set_database(old_db)
 		await db.close()
@@ -3614,3 +3666,46 @@ async def test_single_diff_recovery_via_sent_messages_and_entities(tmp_path):
 	finally:
 		transports_mod.get_platform = old_get_platform
 		await db.close()
+
+
+def test_github_org_webhook_404_and_personal_user_filtering():
+	"""Personal GitHub users do not expose Whole organization button, and org 404 yields clear actionable errors."""
+	from github import GithubException
+	from repositorio.commands import repo_browser
+	from repositorio.github import enrich as gh_enrich, hooks as gh_hooks
+	from repositorio.i18n import Translator
+
+	old_types = dict(gh_enrich._owner_types)
+	try:
+		gh_enrich._owner_types.clear()
+		gh_enrich._owner_types["alice"] = "user"
+		gh_enrich._owner_types["acme-org"] = "organization"
+
+		# 1. Remote browser hides "Whole organization" for personal User accounts, keeps it for Organizations
+		st_user = repo_browser.BrowserState(remote_items=[("github", "alice/demo")], owner_idx=0)
+		_, user_markup = repo_browser.build_remote_add_view([], st_user, Translator("en"))
+		assert not any("cfg:add:org:" in (b.callback_data or "") for r in user_markup.inline_keyboard for b in r)
+
+		st_org = repo_browser.BrowserState(remote_items=[("github", "acme-org/core")], owner_idx=0)
+		_, org_markup = repo_browser.build_remote_add_view([], st_org, Translator("en"))
+		assert any("cfg:add:org:" in (b.callback_data or "") for r in org_markup.inline_keyboard for b in r)
+
+		# 2. GitHub 404 on get_organization / create_hook translates into clear message for User vs Org permissions
+		class FakeClient:
+			def __init__(self, user_type: str):
+				self._user_type = user_type
+
+			def get_organization(self, _name: str):
+				raise GithubException(404, {"message": "Not Found"}, {})
+
+			def get_user(self, _name: str):
+				return SimpleNamespace(type=self._user_type)
+
+		with pytest.raises(RuntimeError, match="personal account"):
+			gh_hooks.create_webhook(FakeClient("User"), "alice/*", "https://example.com/hook", "sec")
+
+		with pytest.raises(RuntimeError, match="admin:org_hook"):
+			gh_hooks.create_webhook(FakeClient("Organization"), "acme-org/*", "https://example.com/hook", "sec")
+	finally:
+		gh_enrich._owner_types.clear()
+		gh_enrich._owner_types.update(old_types)

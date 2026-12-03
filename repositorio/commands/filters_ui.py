@@ -124,19 +124,6 @@ CARD_SIZE_KEYS: dict[str, str] = {
 	"tail": "bot.cfg_card_size_tail",
 }
 
-CARD_SIZE_SHORT_KEYS: dict[str, str] = {
-	"auto": "bot.cfg_card_size_short_auto",
-	"4:1": "bot.cfg_card_size_short_4_1",
-	"3:1": "bot.cfg_card_size_short_3_1",
-	"tail": "bot.cfg_card_size_short_tail",
-}
-
-SILENT_SHORT_KEYS: dict[str, str] = {
-	"smart": "bot.cfg_silent_short_smart",
-	"always": "bot.cfg_silent_short_always",
-	"never": "bot.cfg_silent_short_never",
-}
-
 
 async def safe_answer_callback(
 	callback: CallbackQuery,
@@ -476,7 +463,7 @@ def build_binding_detail_view(
 	target_display: str | None = None,
 	chat_titles: dict[int, str] | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
-	"""Render events, filters (branch/user/path), delivery format, topic, diff/buttons, and sound controls."""
+	"""Render main binding view: Events + Branches, Users + Paths, Topic + Configure, Unbind + Test + Back."""
 	masked = target_display or mask_subscription_target(sub, chat_titles=chat_titles)
 	ev_summary = format_events_summary(sub.events)
 	branch_rules = parse_filter_rules(sub.branch_filter)
@@ -485,18 +472,9 @@ def build_binding_detail_view(
 	branch_summary = format_rules_summary(sub.branch_filter, tr.t("bot.filter_all_default"))
 	user_summary = format_rules_summary(sub.user_filter, tr.t("bot.filter_all_default"))
 	path_summary = format_rules_summary(sub.path_filter, tr.t("bot.filter_all_default"))
-
-	mode = sub.delivery_mode or ("link_preview" if sub.link_preview else "photo")
-	mode_label = tr.t(f"bot.cfg_mode_{mode}") if sub.transport == "telegram" else tr.t("bot.cfg_mode_photo")
 	topic_label = (
 		f"#{sub.thread_title or sub.thread_id}" if sub.thread_id > 0 else tr.t("bot.cfg_topic_none")
 	)
-	silent_label = tr.t(f"bot.cfg_silent_{sub.silent_mode or 'smart'}")
-	diff_state = tr.t("bot.cfg_state_on" if sub.show_diff else "bot.cfg_state_off")
-	btn_state = tr.t("bot.cfg_state_on" if sub.show_buttons else "bot.cfg_state_off")
-	lang_label = get_translator(sub.lang or DEFAULT_LANGUAGE).label
-	size_mode = sub.card_size or DEFAULT_CARD_SIZE_MODE
-	size_label = tr.t(CARD_SIZE_KEYS.get(size_mode, "bot.cfg_card_size_auto"))
 
 	text = tr.t(
 		"bot.cfg_sub_detail",
@@ -504,27 +482,83 @@ def build_binding_detail_view(
 		repo=escape(repo.full_name),
 		target=escape(masked),
 		transport=sub.transport,
+		topic=escape(topic_label),
 		events=escape(ev_summary),
 		branch=escape(branch_summary),
 		users=escape(user_summary),
 		paths=escape(path_summary),
-		mode=escape(mode_label),
-		topic=escape(topic_label),
-		silent=escape(silent_label),
-		diff_state=escape(diff_state),
-		btn_state=escape(btn_state),
-		lang=escape(lang_label),
-		card_size=escape(size_label),
 	)
 
+	br_badge = f" ({len(branch_rules)})" if branch_rules else ""
+	ur_badge = f" ({len(user_rules)})" if user_rules else ""
+	pt_badge = f" ({len(path_rules)})" if path_rules else ""
+
+	rows: list[list[InlineKeyboardButton]] = [
+		[
+			InlineKeyboardButton(text=tr.t("bot.cfg_btn_events"), callback_data=f"{prefix}:evs:{sub.id}"),
+			InlineKeyboardButton(
+				text=tr.t("bot.cfg_btn_branches", badge=br_badge),
+				callback_data=f"{prefix}:brs:{sub.id}:0",
+			),
+		],
+		[
+			InlineKeyboardButton(
+				text=tr.t("bot.cfg_btn_users", badge=ur_badge),
+				callback_data=f"{prefix}:usrs:{sub.id}:0",
+			),
+			InlineKeyboardButton(
+				text=tr.t("bot.cfg_btn_paths", badge=pt_badge),
+				callback_data=f"{prefix}:pts:{sub.id}:0",
+			),
+		],
+	]
+
+	if sub.transport == "telegram":
+		rows.append([
+			InlineKeyboardButton(
+				text=tr.t("bot.cfg_btn_topic", topic=topic_label),
+				callback_data=f"{prefix}:thr:{sub.id}",
+			),
+			InlineKeyboardButton(
+				text=tr.t("bot.cfg_btn_configure"),
+				callback_data=f"{prefix}:opts:{sub.id}",
+			),
+		])
+	else:
+		rows.append([
+			InlineKeyboardButton(
+				text=tr.t("bot.cfg_btn_configure"),
+				callback_data=f"{prefix}:opts:{sub.id}",
+			),
+		])
+
+	resolved_back = back_cb or (f"{prefix}:repo:{repo.id}" if prefix == "cfg" else f"{prefix}:home")
+	row_footer: list[InlineKeyboardButton] = []
+	if allow_delete:
+		row_footer.append(
+			InlineKeyboardButton(text=tr.t("bot.cfg_btn_unbind"), callback_data=f"{prefix}:delask:{sub.id}")
+		)
+	row_footer.append(
+		InlineKeyboardButton(text=tr.t("bot.cfg_btn_test_delivery"), callback_data=f"{prefix}:subtest:{sub.id}")
+	)
+	row_footer.append(InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data=resolved_back))
+	rows.append(row_footer)
+	return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_binding_events_view(
+	repo: Repository,
+	sub: Subscription,
+	tr: Translator,
+	*,
+	prefix: str = "cfg",
+) -> tuple[str, InlineKeyboardMarkup]:
+	"""Render the Events toggle submenu for a single binding."""
 	active = _parse_event_set(sub.events)
 	is_all = active is None
-
+	text = tr.t("bot.cfg_events_title", id=sub.id, repo=escape(repo.full_name))
 	row1 = [
-		InlineKeyboardButton(
-			text=("✅ " if is_all else "") + "all",
-			callback_data=f"{prefix}:ev:{sub.id}:all",
-		),
+		InlineKeyboardButton(text=("✅ " if is_all else "") + "all", callback_data=f"{prefix}:ev:{sub.id}:all"),
 	] + [
 		InlineKeyboardButton(
 			text=("✅ " if (active is not None and ev in active) else "") + ev,
@@ -532,7 +566,6 @@ def build_binding_detail_view(
 		)
 		for ev in VALID_EVENTS[:2]
 	]
-
 	row2 = [
 		InlineKeyboardButton(
 			text=("✅ " if (active is not None and ev in active) else "") + ev,
@@ -540,92 +573,52 @@ def build_binding_detail_view(
 		)
 		for ev in VALID_EVENTS[2:]
 	]
-
-	br_badge = f" ({len(branch_rules)})" if branch_rules else ""
-	ur_badge = f" ({len(user_rules)})" if user_rules else ""
-	pt_badge = f" ({len(path_rules)})" if path_rules else ""
-	row_filters = [
-		InlineKeyboardButton(
-			text=tr.t("bot.cfg_btn_branches", badge=br_badge),
-			callback_data=f"{prefix}:brs:{sub.id}:0",
-		),
-		InlineKeyboardButton(
-			text=tr.t("bot.cfg_btn_users", badge=ur_badge),
-			callback_data=f"{prefix}:usrs:{sub.id}:0",
-		),
-		InlineKeyboardButton(
-			text=tr.t("bot.cfg_btn_paths", badge=pt_badge),
-			callback_data=f"{prefix}:pts:{sub.id}:0",
-		),
+	rows = [
+		row1,
+		row2,
+		[InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data=f"{prefix}:sub:{sub.id}")],
 	]
+	return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
-	size_short = tr.t(CARD_SIZE_SHORT_KEYS.get(size_mode, "bot.cfg_card_size_short_auto"))
-	silent_short = tr.t(SILENT_SHORT_KEYS.get(sub.silent_mode or "smart", "bot.cfg_silent_short_smart"))
-	diff_mark = "✅" if sub.show_diff else "❌"
-	btn_mark = "✅" if sub.show_buttons else "❌"
 
-	rows = [row1, row2, row_filters]
+def build_binding_options_view(
+	repo: Repository,
+	sub: Subscription,
+	tr: Translator,
+	*,
+	prefix: str = "cfg",
+) -> tuple[str, InlineKeyboardMarkup]:
+	"""Render secondary delivery/card/language settings strictly 2 per row without status spam."""
+	text = tr.t("bot.cfg_opts_title", id=sub.id, repo=escape(repo.full_name))
+	mode = sub.delivery_mode or ("link_preview" if sub.link_preview else "photo")
+	mode_label = tr.t(f"bot.cfg_mode_{mode}") if sub.transport == "telegram" else tr.t("bot.cfg_mode_photo")
+	size_mode = sub.card_size or DEFAULT_CARD_SIZE_MODE
+	size_label = tr.t(CARD_SIZE_KEYS.get(size_mode, "bot.cfg_card_size_auto"))
+	diff_state = tr.t("bot.cfg_state_on" if sub.show_diff else "bot.cfg_state_off")
+	btn_state = tr.t("bot.cfg_state_on" if sub.show_buttons else "bot.cfg_state_off")
+	silent_label = tr.t(f"bot.cfg_silent_{sub.silent_mode or 'smart'}")
+	lang_label = get_translator(sub.lang or DEFAULT_LANGUAGE).label
+
+	rows: list[list[InlineKeyboardButton]] = []
 	if sub.transport == "telegram":
 		rows.append([
-			InlineKeyboardButton(
-				text=tr.t("bot.cfg_btn_format", mode=mode_label),
-				callback_data=f"{prefix}:fmt:{sub.id}",
-			),
-			InlineKeyboardButton(
-				text=tr.t("bot.cfg_btn_topic", topic=topic_label),
-				callback_data=f"{prefix}:thr:{sub.id}",
-			),
+			InlineKeyboardButton(text=tr.t("bot.cfg_btn_format", mode=mode_label), callback_data=f"{prefix}:fmt:{sub.id}"),
+			InlineKeyboardButton(text=tr.t("bot.cfg_btn_card_size", mode=size_label), callback_data=f"{prefix}:csz:{sub.id}"),
 		])
 		rows.append([
-			InlineKeyboardButton(
-				text=tr.t("bot.cfg_btn_diff_short", mark=diff_mark),
-				callback_data=f"{prefix}:diff:{sub.id}",
-			),
-			InlineKeyboardButton(
-				text=tr.t("bot.cfg_btn_buttons_short", mark=btn_mark),
-				callback_data=f"{prefix}:btns:{sub.id}",
-			),
-			InlineKeyboardButton(
-				text=tr.t("bot.cfg_btn_card_size_short", mode=size_short),
-				callback_data=f"{prefix}:csz:{sub.id}",
-			),
+			InlineKeyboardButton(text=tr.t("bot.cfg_btn_diff_toggle", state=diff_state), callback_data=f"{prefix}:diff:{sub.id}"),
+			InlineKeyboardButton(text=tr.t("bot.cfg_btn_buttons_toggle", state=btn_state), callback_data=f"{prefix}:btns:{sub.id}"),
 		])
 		rows.append([
-			InlineKeyboardButton(
-				text=tr.t("bot.cfg_btn_silent_short", mode=silent_short),
-				callback_data=f"{prefix}:sil:{sub.id}",
-			),
-			InlineKeyboardButton(
-				text=tr.t("bot.cfg_btn_lang_short", lang=lang_label),
-				callback_data=f"{prefix}:lng:{sub.id}",
-			),
+			InlineKeyboardButton(text=tr.t("bot.cfg_btn_silent", mode=silent_label), callback_data=f"{prefix}:sil:{sub.id}"),
+			InlineKeyboardButton(text=tr.t("bot.cfg_btn_lang", lang=lang_label), callback_data=f"{prefix}:lng:{sub.id}"),
 		])
 	else:
 		rows.append([
-			InlineKeyboardButton(
-				text=tr.t("bot.cfg_btn_card_size_short", mode=size_short),
-				callback_data=f"{prefix}:csz:{sub.id}",
-			),
-			InlineKeyboardButton(
-				text=tr.t("bot.cfg_btn_lang_short", lang=lang_label),
-				callback_data=f"{prefix}:lng:{sub.id}",
-			),
+			InlineKeyboardButton(text=tr.t("bot.cfg_btn_card_size", mode=size_label), callback_data=f"{prefix}:csz:{sub.id}"),
+			InlineKeyboardButton(text=tr.t("bot.cfg_btn_lang", lang=lang_label), callback_data=f"{prefix}:lng:{sub.id}"),
 		])
-
-	resolved_back = back_cb or (f"{prefix}:repo:{repo.id}" if prefix == "cfg" else f"{prefix}:home")
-	row_footer = [
-		InlineKeyboardButton(
-			text=tr.t("bot.cfg_btn_test_delivery"),
-			callback_data=f"{prefix}:subtest:{sub.id}",
-		),
-	]
-	if allow_delete:
-		row_footer.append(
-			InlineKeyboardButton(text=tr.t("bot.cfg_btn_unbind"), callback_data=f"{prefix}:delask:{sub.id}")
-		)
-	row_footer.append(InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data=resolved_back))
-	rows.append(row_footer)
-
+	rows.append([InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data=f"{prefix}:sub:{sub.id}")])
 	return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -639,7 +632,7 @@ def build_batch_detail_view(
 	transport_filter: str | None = None,
 	chat_titles: dict[int, str] | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
-	"""Render multi-binding batch editor previewing only the first 2-3 bindings with proper plurals."""
+	"""Render compact multi-binding batch editor delegating Events & Configure to 2-column submenus."""
 	subs = [sub for _, sub in pairs]
 	items_plural = tr.plural("binding", len(pairs))
 	lines = [tr.t("bot.batch_title", items=items_plural), ""]
@@ -660,77 +653,34 @@ def build_batch_detail_view(
 	if remaining > 0:
 		lines.append(tr.t("bot.batch_more_preview", count=remaining))
 
-	all_count = sum(1 for sub in subs if sub.events == "all")
-	all_badge = "✅ " if all_count == len(subs) else ("◐ " if all_count > 0 else "")
-	row1 = [InlineKeyboardButton(text=f"{all_badge}all", callback_data=f"{prefix}:m:ev:all")]
-
-	def _ev_btn(ev: str) -> InlineKeyboardButton:
-		cnt = sum(1 for sub in subs if (s := _parse_event_set(sub.events)) is None or ev in s)
-		badge = "✅ " if cnt == len(subs) else ("◐ " if cnt > 0 else "")
-		return InlineKeyboardButton(text=f"{badge}{ev}", callback_data=f"{prefix}:m:ev:{ev}")
-
-	row1.extend(_ev_btn(ev) for ev in VALID_EVENTS[:2])
-	row2 = [_ev_btn(ev) for ev in VALID_EVENTS[2:]]
-
 	br_distinct = collect_distinct_rules_with_counts(subs, "branch")
 	ur_distinct = collect_distinct_rules_with_counts(subs, "user")
 	pt_distinct = collect_distinct_rules_with_counts(subs, "path")
 	br_badge = f" ({len(br_distinct)})" if br_distinct else ""
 	ur_badge = f" ({len(ur_distinct)})" if ur_distinct else ""
 	pt_badge = f" ({len(pt_distinct)})" if pt_distinct else ""
-	row_filters = [
-		InlineKeyboardButton(
-			text=tr.t("bot.cfg_btn_branches", badge=br_badge),
-			callback_data=f"{prefix}:m:brs:0",
-		),
-		InlineKeyboardButton(
-			text=tr.t("bot.cfg_btn_users", badge=ur_badge),
-			callback_data=f"{prefix}:m:usrs:0",
-		),
-		InlineKeyboardButton(
-			text=tr.t("bot.cfg_btn_paths", badge=pt_badge),
-			callback_data=f"{prefix}:m:pts:0",
-		),
+
+	rows: list[list[InlineKeyboardButton]] = [
+		[
+			InlineKeyboardButton(text=tr.t("bot.cfg_btn_events"), callback_data=f"{prefix}:m:evs"),
+			InlineKeyboardButton(text=tr.t("bot.cfg_btn_branches", badge=br_badge), callback_data=f"{prefix}:m:brs:0"),
+		],
+		[
+			InlineKeyboardButton(text=tr.t("bot.cfg_btn_users", badge=ur_badge), callback_data=f"{prefix}:m:usrs:0"),
+			InlineKeyboardButton(text=tr.t("bot.cfg_btn_paths", badge=pt_badge), callback_data=f"{prefix}:m:pts:0"),
+		],
 	]
 
-	rows = [row1, row2, row_filters]
-	langs = {(s.lang or DEFAULT_LANGUAGE).lower() for s in subs}
-	lang_lbl = get_translator(next(iter(langs))).label if len(langs) == 1 else "…"
-	sizes = {(s.card_size or DEFAULT_CARD_SIZE_MODE).lower() for s in subs}
-	size_lbl = tr.t(CARD_SIZE_SHORT_KEYS.get(next(iter(sizes)), "bot.cfg_card_size_short_auto")) if len(sizes) == 1 else "…"
-	tg_subs = [sub for sub in subs if sub.transport == "telegram"]
-	if tg_subs:
-		modes = {s.delivery_mode or ("link_preview" if s.link_preview else "photo") for s in tg_subs}
-		mode_lbl = tr.t(f"bot.cfg_mode_{next(iter(modes))}") if len(modes) == 1 else "…"
-		diff_cnt = sum(1 for s in tg_subs if s.show_diff)
-		btn_cnt = sum(1 for s in tg_subs if s.show_buttons)
-		diff_badge = "✅ " if diff_cnt == len(tg_subs) else ("◐ " if diff_cnt > 0 else "❌ ")
-		btn_badge = "✅ " if btn_cnt == len(tg_subs) else ("◐ " if btn_cnt > 0 else "❌ ")
-		sil_modes = {s.silent_mode or "smart" for s in tg_subs}
-		sil_lbl = tr.t(SILENT_SHORT_KEYS.get(next(iter(sil_modes)), "bot.cfg_silent_short_smart")) if len(sil_modes) == 1 else "…"
-		rows.append([
-			InlineKeyboardButton(text=tr.t("bot.batch_btn_format", mode=mode_lbl), callback_data=f"{prefix}:m:fmt"),
-		])
-		rows.append([
-			InlineKeyboardButton(text=f"{diff_badge}{tr.t('bot.batch_btn_diff_toggle')}", callback_data=f"{prefix}:m:diff"),
-			InlineKeyboardButton(text=f"{btn_badge}{tr.t('bot.batch_btn_buttons_toggle')}", callback_data=f"{prefix}:m:btns"),
-			InlineKeyboardButton(text=tr.t("bot.cfg_btn_card_size_short", mode=size_lbl), callback_data=f"{prefix}:m:csz"),
-		])
-		rows.append([
-			InlineKeyboardButton(text=tr.t("bot.cfg_btn_silent_short", mode=sil_lbl), callback_data=f"{prefix}:m:sil"),
-			InlineKeyboardButton(text=tr.t("bot.cfg_btn_lang_short", lang=lang_lbl), callback_data=f"{prefix}:m:lng"),
-		])
-	else:
-		rows.append([
-			InlineKeyboardButton(text=tr.t("bot.cfg_btn_card_size_short", mode=size_lbl), callback_data=f"{prefix}:m:csz"),
-			InlineKeyboardButton(text=tr.t("bot.cfg_btn_lang_short", lang=lang_lbl), callback_data=f"{prefix}:m:lng"),
-		])
+	row_opts: list[InlineKeyboardButton] = [
+		InlineKeyboardButton(text=tr.t("bot.cfg_btn_configure"), callback_data=f"{prefix}:m:opts"),
+	]
 	if prefix == "cfg":
 		flt_label = tr.t(
 			"bot.batch_filter_cycle",
 			mode=transport_filter or tr.t("bot.batch_filter_all"),
 		)
-		rows.append([InlineKeyboardButton(text=flt_label, callback_data=f"{prefix}:m:flt")])
+		row_opts.append(InlineKeyboardButton(text=flt_label, callback_data=f"{prefix}:m:flt"))
+	rows.append(row_opts)
 
 	row_footer = []
 	if allow_delete:
@@ -743,6 +693,85 @@ def build_batch_detail_view(
 	row_footer.append(InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data=back_cb))
 	rows.append(row_footer)
 	return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_batch_events_view(
+	pairs: list[tuple[Repository, Subscription]],
+	tr: Translator,
+	*,
+	prefix: str,
+) -> tuple[str, InlineKeyboardMarkup]:
+	"""Render the Events toggle submenu for a multi-binding batch session."""
+	subs = [sub for _, sub in pairs]
+	items_plural = tr.plural("binding", len(pairs))
+	text = tr.t("bot.batch_events_title", items=items_plural)
+
+	all_count = sum(1 for sub in subs if sub.events == "all")
+	all_badge = "✅ " if all_count == len(subs) else ("◐ " if all_count > 0 else "")
+	row1 = [InlineKeyboardButton(text=f"{all_badge}all", callback_data=f"{prefix}:m:ev:all")]
+
+	def _ev_btn(ev: str) -> InlineKeyboardButton:
+		cnt = sum(1 for sub in subs if (s := _parse_event_set(sub.events)) is None or ev in s)
+		badge = "✅ " if cnt == len(subs) else ("◐ " if cnt > 0 else "")
+		return InlineKeyboardButton(text=f"{badge}{ev}", callback_data=f"{prefix}:m:ev:{ev}")
+
+	row1.extend(_ev_btn(ev) for ev in VALID_EVENTS[:2])
+	row2 = [_ev_btn(ev) for ev in VALID_EVENTS[2:]]
+	rows = [
+		row1,
+		row2,
+		[InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data=f"{prefix}:m:open")],
+	]
+	return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_batch_options_view(
+	pairs: list[tuple[Repository, Subscription]],
+	tr: Translator,
+	*,
+	prefix: str,
+) -> tuple[str, InlineKeyboardMarkup]:
+	"""Render batch secondary settings strictly 2 per row without status spam."""
+	subs = [sub for _, sub in pairs]
+	items_plural = tr.plural("binding", len(pairs))
+	text = tr.t("bot.batch_opts_title", items=items_plural)
+
+	langs = {(s.lang or DEFAULT_LANGUAGE).lower() for s in subs}
+	lang_lbl = get_translator(next(iter(langs))).label if len(langs) == 1 else "…"
+	sizes = {(s.card_size or DEFAULT_CARD_SIZE_MODE).lower() for s in subs}
+	size_lbl = tr.t(CARD_SIZE_KEYS.get(next(iter(sizes)), "bot.cfg_card_size_auto")) if len(sizes) == 1 else "…"
+
+	tg_subs = [sub for sub in subs if sub.transport == "telegram"]
+	rows: list[list[InlineKeyboardButton]] = []
+	if tg_subs:
+		modes = {s.delivery_mode or ("link_preview" if s.link_preview else "photo") for s in tg_subs}
+		mode_lbl = tr.t(f"bot.cfg_mode_{next(iter(modes))}") if len(modes) == 1 else "…"
+		diff_cnt = sum(1 for s in tg_subs if s.show_diff)
+		btn_cnt = sum(1 for s in tg_subs if s.show_buttons)
+		diff_state = tr.t("bot.cfg_state_on") if diff_cnt == len(tg_subs) else (tr.t("bot.cfg_state_off") if diff_cnt == 0 else "◐")
+		btn_state = tr.t("bot.cfg_state_on") if btn_cnt == len(tg_subs) else (tr.t("bot.cfg_state_off") if btn_cnt == 0 else "◐")
+		sil_modes = {s.silent_mode or "smart" for s in tg_subs}
+		sil_lbl = tr.t(f"bot.cfg_silent_{next(iter(sil_modes))}") if len(sil_modes) == 1 else "…"
+		rows.append([
+			InlineKeyboardButton(text=tr.t("bot.batch_btn_format", mode=mode_lbl), callback_data=f"{prefix}:m:fmt"),
+			InlineKeyboardButton(text=tr.t("bot.cfg_btn_card_size", mode=size_lbl), callback_data=f"{prefix}:m:csz"),
+		])
+		rows.append([
+			InlineKeyboardButton(text=tr.t("bot.batch_btn_diff_toggle", state=diff_state), callback_data=f"{prefix}:m:diff"),
+			InlineKeyboardButton(text=tr.t("bot.batch_btn_buttons_toggle", state=btn_state), callback_data=f"{prefix}:m:btns"),
+		])
+		rows.append([
+			InlineKeyboardButton(text=tr.t("bot.batch_btn_silent", mode=sil_lbl), callback_data=f"{prefix}:m:sil"),
+			InlineKeyboardButton(text=tr.t("bot.batch_btn_lang", lang=lang_lbl), callback_data=f"{prefix}:m:lng"),
+		])
+	else:
+		rows.append([
+			InlineKeyboardButton(text=tr.t("bot.cfg_btn_card_size", mode=size_lbl), callback_data=f"{prefix}:m:csz"),
+			InlineKeyboardButton(text=tr.t("bot.batch_btn_lang", lang=lang_lbl), callback_data=f"{prefix}:m:lng"),
+		])
+
+	rows.append([InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data=f"{prefix}:m:open")])
+	return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def build_rule_picker_view(
@@ -1042,6 +1071,30 @@ async def handle_filter_callback(
 	sub_id = _safe_int(parts[2])
 	chat_titles = await db.get_chat_titles()
 
+	if action == "evs" and sub_id is not None:
+		pair = await _load_scoped_sub(db, sub_id, expected_chat_id)
+		if pair is None:
+			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
+			return True
+		repo, sub = pair
+		text, markup = build_binding_events_view(repo, sub, tr, prefix=prefix)
+		if msg:
+			await safe_edit_message(msg, text, markup)
+		await callback.answer()
+		return True
+
+	if action == "opts" and sub_id is not None:
+		pair = await _load_scoped_sub(db, sub_id, expected_chat_id)
+		if pair is None:
+			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
+			return True
+		repo, sub = pair
+		text, markup = build_binding_options_view(repo, sub, tr, prefix=prefix)
+		if msg:
+			await safe_edit_message(msg, text, markup)
+		await callback.answer()
+		return True
+
 	if action == "ev" and sub_id is not None and len(parts) >= 4:
 		pair = await _load_scoped_sub(db, sub_id, expected_chat_id)
 		if pair is None:
@@ -1057,7 +1110,7 @@ async def handle_filter_callback(
 			return True
 		await db.update_subscription_events_by_id(sub.id, new_events)
 		sub.events = new_events
-		text, markup = build_binding_detail_view(repo, sub, tr, prefix=prefix, chat_titles=chat_titles)
+		text, markup = build_binding_events_view(repo, sub, tr, prefix=prefix)
 		if msg:
 			await safe_edit_message(msg, text, markup)
 		await callback.answer()
@@ -1078,7 +1131,7 @@ async def handle_filter_callback(
 			new_size = _next_cycle(CARD_SIZE_MODES, (sub.card_size or DEFAULT_CARD_SIZE_MODE).lower())
 			await db.update_subscription_card_size_by_id(sub.id, new_size)
 			sub.card_size = new_size
-		text, markup = build_binding_detail_view(repo, sub, tr, prefix=prefix, chat_titles=chat_titles)
+		text, markup = build_binding_options_view(repo, sub, tr, prefix=prefix)
 		if msg:
 			await safe_edit_message(msg, text, markup)
 		await callback.answer()
@@ -1113,7 +1166,7 @@ async def handle_filter_callback(
 			new_sil = _next_cycle(SILENT_MODES, sub.silent_mode or "smart")
 			await db.update_subscription_silent_mode_by_id(sub.id, new_sil)
 			sub.silent_mode = new_sil
-		text, markup = build_binding_detail_view(repo, sub, tr, prefix=prefix, chat_titles=chat_titles)
+		text, markup = build_binding_options_view(repo, sub, tr, prefix=prefix)
 		if msg:
 			await safe_edit_message(msg, text, markup)
 		await callback.answer()
@@ -1326,6 +1379,18 @@ async def _handle_batch_callback(
 		await callback.answer()
 		return True
 
+	if action == "evs":
+		text, markup = build_batch_events_view(pairs, tr, prefix=prefix)
+		await safe_edit_message(msg, text, markup)
+		await callback.answer()
+		return True
+
+	if action == "opts":
+		text, markup = build_batch_options_view(pairs, tr, prefix=prefix)
+		await safe_edit_message(msg, text, markup)
+		await callback.answer()
+		return True
+
 	if action in ("lng", "csz"):
 		subs = [sub for _, sub in pairs]
 		if action == "lng":
@@ -1344,9 +1409,7 @@ async def _handle_batch_callback(
 			for sub in subs:
 				sub.card_size = new_size
 
-		text, markup = build_batch_detail_view(
-			pairs, tr, prefix=prefix, back_cb=session.back_cb, transport_filter=session.transport_filter, chat_titles=chat_titles,
-		)
+		text, markup = build_batch_options_view(pairs, tr, prefix=prefix)
 		await safe_edit_message(msg, text, markup)
 		await callback.answer()
 		return True
@@ -1391,9 +1454,7 @@ async def _handle_batch_callback(
 			for sub in tg_subs:
 				sub.silent_mode = new_sil
 
-		text, markup = build_batch_detail_view(
-			pairs, tr, prefix=prefix, back_cb=session.back_cb, transport_filter=session.transport_filter, chat_titles=chat_titles,
-		)
+		text, markup = build_batch_options_view(pairs, tr, prefix=prefix)
 		await safe_edit_message(msg, text, markup)
 		await callback.answer()
 		return True
@@ -1428,9 +1489,7 @@ async def _handle_batch_callback(
 		for _, sub in pairs:
 			if sub.id in by_id:
 				sub.events = by_id[sub.id]
-		text, markup = build_batch_detail_view(
-			pairs, tr, prefix=prefix, back_cb=session.back_cb, transport_filter=session.transport_filter, chat_titles=chat_titles,
-		)
+		text, markup = build_batch_events_view(pairs, tr, prefix=prefix)
 		await safe_edit_message(msg, text, markup)
 		await callback.answer()
 		return True

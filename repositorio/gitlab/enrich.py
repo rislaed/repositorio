@@ -412,6 +412,9 @@ async def fetch_gitlab_accessible_repos(max_pages: int = 3) -> list[str]:
 			for item in data:
 				if isinstance(item, dict) and item.get("path_with_namespace"):
 					fn = str(item["path_with_namespace"])
+					ns_obj = item.get("namespace")
+					if isinstance(ns_obj, dict) and ns_obj.get("full_path") and ns_obj.get("kind"):
+						_namespace_kinds[str(ns_obj["full_path"]).lower()] = str(ns_obj["kind"]).lower()
 					if fn.lower() not in seen:
 						seen.add(fn.lower())
 						repos.append(fn)
@@ -426,6 +429,8 @@ async def fetch_gitlab_accessible_repos(max_pages: int = 3) -> list[str]:
 			if isinstance(groups_data, list):
 				for grp in groups_data[:20]:
 					gid = grp.get("id") if isinstance(grp, dict) else None
+					if isinstance(grp, dict) and grp.get("full_path"):
+						_namespace_kinds[str(grp["full_path"]).lower()] = "group"
 					if not gid:
 						continue
 					gprojs = await _fetch_json(
@@ -441,3 +446,14 @@ async def fetch_gitlab_accessible_repos(max_pages: int = 3) -> list[str]:
 									seen.add(fn.lower())
 									repos.append(fn)
 	return repos
+
+
+_namespace_kinds: dict[str, str] = {}
+
+
+def is_gitlab_group(namespace: str) -> bool | None:
+	"""Return cached namespace kind (`True` for group, `False` for user, `None` if unknown)."""
+	kind = _namespace_kinds.get(namespace.strip("/").lower())
+	if kind is None:
+		return None
+	return kind == "group"

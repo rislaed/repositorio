@@ -266,12 +266,12 @@ async def build_repo_detail_view(
 	])
 	buttons.append([
 		InlineKeyboardButton(
-			text=tr.t("bot.cfg_btn_test_delivery"),
-			callback_data=f"cfg:test:{repo.id}",
-		),
-		InlineKeyboardButton(
 			text=tr.t("bot.cfg_btn_delete_repo"),
 			callback_data=f"cfg:repodelask:{repo.id}",
+		),
+		InlineKeyboardButton(
+			text=tr.t("bot.cfg_btn_test_delivery"),
+			callback_data=f"cfg:test:{repo.id}",
 		),
 		InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data="cfg:repos"),
 	])
@@ -346,10 +346,8 @@ async def build_group_detail_view(
 		),
 		header_text=tr.t("bot.cfg_group_detail_header", title=escape(title), chat_id=group.chat_id),
 		bound_repo_ids=set(bound_by_repo.keys()),
+		footer_extra_btn=(tr.t("bot.cfg_btn_unlink_group"), f"cfg:grp_unlink:{group_chat_id}"),
 	)
-	markup.inline_keyboard.append([
-		InlineKeyboardButton(text=tr.t("bot.cfg_btn_unlink_group"), callback_data=f"cfg:grp_unlink:{group_chat_id}")
-	])
 	return text, markup
 
 
@@ -417,12 +415,13 @@ async def build_bindings_multiselect_view(
 				callback_data="cfg:bm:go",
 			)
 		])
+	page_ids = {sub.id for _, sub in page_pairs}
+	all_selected = bool(page_ids) and page_ids <= state.selected_repo_ids
+	all_key = "bot.browser_btn_none_here" if all_selected else "bot.browser_btn_all_here"
 	footer: list[InlineKeyboardButton] = [
-		InlineKeyboardButton(text=tr.t("bot.browser_btn_all_here"), callback_data=f"cfg:bm:all:{page}"),
+		InlineKeyboardButton(text=tr.t(all_key), callback_data=f"cfg:bm:all:{page}"),
+		InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data=back_cb),
 	]
-	if state.selected_repo_ids:
-		footer.append(InlineKeyboardButton(text=tr.t("bot.browser_btn_clear_sel"), callback_data=f"cfg:bm:clr:{page}"))
-	footer.append(InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data=back_cb))
 	rows.append(footer)
 	return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
 

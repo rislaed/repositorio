@@ -6,6 +6,7 @@ import logging
 import re
 
 from aiogram import F, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
@@ -41,6 +42,7 @@ group_router.callback_query.filter(GroupOwner())
 
 _db: Database | None = None
 _MENTION_HASH_RE = re.compile(r"@([A-Za-z0-9_]{3,})\s+([A-Za-z0-9]{6,16})\b")
+_MENTION_DEL_RE = re.compile(r"(?:^|\s)@([A-Za-z0-9_]{3,})\s+/?del(?:\s|$)", re.IGNORECASE)
 
 
 def set_database(db: Database):
@@ -358,15 +360,34 @@ async def cmd_group_events(message: Message):
 
 
 @group_router.message(Command("del"))
+@group_router.message(F.text.regexp(r"(?i)(?:^|\s)@[A-Za-z0-9_]{3,}\s+/?del(?:\s|$)"))
 async def cmd_group_delete_reply(message: Message):
-	"""Delete the replied-to message inside this group/topic."""
+	"""Delete the replied-to message inside this group/topic (supports `/del`, `/del@bot`, `@bot /del`)."""
+	text = message.text or ""
+	if not text.lstrip().startswith("/"):
+		m = _MENTION_DEL_RE.search(text)
+		if m is None:
+			return
+		mention_user = m.group(1).lower()
+		bot_username = await _get_bot_username(message)
+		if bot_username and mention_user != bot_username:
+			return
+
 	target = getattr(message, "reply_to_message", None)
-	if target is None or message.bot is None:
+	if target is None or getattr(target, "forum_topic_created", None) is not None or message.bot is None:
 		return
 	try:
 		await message.bot.delete_message(chat_id=message.chat.id, message_id=target.message_id)
+	except TelegramBadRequest as exc:
+		log.warning("Failed to delete replied message %d in chat %d: %s", target.message_id, message.chat.id, exc)
+		tr = get_user_translator(message)
+		try:
+			await message.answer(tr.t("bot.fwd_delete_failed", error=escape(str(exc))))
+		except Exception:
+			pass
+		return
 	except Exception:
-		log.debug("Failed to delete replied message %d in chat %d", target.message_id, message.chat.id, exc_info=True)
+		log.warning("Failed to delete replied message %d in chat %d", target.message_id, message.chat.id, exc_info=True)
 		return
 	try:
 		await message.bot.delete_message(chat_id=message.chat.id, message_id=message.message_id)

@@ -352,9 +352,23 @@ async def fetch_github_accessible_repos(max_pages: int = 3) -> list[str]:
 			for item in data:
 				if isinstance(item, dict) and item.get("full_name"):
 					fn = str(item["full_name"])
+					owner_obj = item.get("owner")
+					if isinstance(owner_obj, dict) and owner_obj.get("login") and owner_obj.get("type"):
+						_owner_types[str(owner_obj["login"]).lower()] = str(owner_obj["type"]).lower()
 					if fn.lower() not in seen:
 						seen.add(fn.lower())
 						repos.append(fn)
 			if len(data) < 100:
 				break
 	return repos
+
+
+_owner_types: dict[str, str] = {}
+
+
+def is_github_organization(owner: str) -> bool | None:
+	"""Return cached owner type (`True` for Organization, `False` for User, `None` if unknown)."""
+	kind = _owner_types.get(owner.strip().lower())
+	if kind is None:
+		return None
+	return kind == "organization"

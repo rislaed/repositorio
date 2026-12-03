@@ -151,11 +151,11 @@ def _parse_merge_request(payload: dict) -> PullRequestEvent | None:
 	elif merge_status in ("cannot_be_merged", "conflict", "cannot_be_merged_recheck"):
 		mergeable = False
 
-	title = str(attrs.get("title", ""))
+	raw_title = str(attrs.get("title", ""))
 	is_draft = bool(
 		attrs.get("draft")
 		or attrs.get("work_in_progress")
-		or title.startswith(("Draft:", "WIP:", "[Draft]", "[WIP]"))
+		or raw_title.startswith(("Draft:", "WIP:", "[Draft]", "[WIP]"))
 	)
 	reviewers = [
 		str(r.get("username"))
@@ -168,7 +168,7 @@ def _parse_merge_request(payload: dict) -> PullRequestEvent | None:
 		platform="gitlab",
 		action=mapped_action,
 		number=int(attrs.get("iid", 0)),
-		title=title,
+		title=raw_title,
 		source_branch=attrs.get("source_branch", ""),
 		target_branch=attrs.get("target_branch", ""),
 		author=actor,
@@ -176,6 +176,7 @@ def _parse_merge_request(payload: dict) -> PullRequestEvent | None:
 		merged_by=actor if mapped_action == "merged" else None,
 		url=attrs.get("url", ""),
 		draft=is_draft,
+		description=str(attrs.get("description") or ""),
 		requested_reviewers=reviewers,
 	)
 

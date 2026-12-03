@@ -404,20 +404,20 @@ async def build_bindings_multiselect_view(
 			nav.append(InlineKeyboardButton(text="»", callback_data=f"cfg:bm:pg:{page + 1}"))
 		rows.append(nav)
 
-	if state.selected_repo_ids:
-		rows.append([
-			InlineKeyboardButton(
-				text=tr.t("bot.browser_btn_configure", count=len(state.selected_repo_ids)),
-				callback_data="cfg:bm:go",
-			)
-		])
 	page_ids = {sub.id for _, sub in page_pairs}
 	all_selected = bool(page_ids) and page_ids <= state.selected_repo_ids
 	all_key = "bot.browser_btn_none_here" if all_selected else "bot.browser_btn_all_here"
 	footer: list[InlineKeyboardButton] = [
 		InlineKeyboardButton(text=tr.t(all_key), callback_data=f"cfg:bm:all:{page}"),
-		InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data=back_cb),
 	]
+	if state.selected_repo_ids:
+		footer.append(
+			InlineKeyboardButton(
+				text=tr.t("bot.browser_btn_configure", count=len(state.selected_repo_ids)),
+				callback_data="cfg:bm:go",
+			)
+		)
+	footer.append(InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data=back_cb))
 	rows.append(footer)
 	return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
 

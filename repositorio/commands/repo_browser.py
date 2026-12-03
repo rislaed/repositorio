@@ -357,32 +357,36 @@ def _action_rows(
 ) -> list[list[InlineKeyboardButton]]:
 	rows: list[list[InlineKeyboardButton]] = []
 	if state.multi_mode:
-		if state.selected_repo_ids:
-			rows.append([
-				InlineKeyboardButton(
-					text=tr.t("bot.browser_btn_configure", count=len(state.selected_repo_ids)),
-					callback_data=f"{cb_prefix}:go",
-				),
-			])
-
-		nav_row: list[InlineKeyboardButton] = []
+		controls: list[InlineKeyboardButton] = []
 		if show_all_toggle:
 			all_key = "bot.browser_btn_none_here" if all_here_selected else "bot.browser_btn_all_here"
-			nav_row.append(
+			controls.append(
 				InlineKeyboardButton(
 					text=tr.t(all_key),
 					callback_data=f"{cb_prefix}:all:{owner_idx}:{state.page}",
 				)
 			)
-		nav_row.append(
-			InlineKeyboardButton(
-				text=tr.t("bot.browser_btn_multi_off"),
-				callback_data=f"{cb_prefix}:ms:{owner_idx}:{state.page}",
+		if state.selected_repo_ids:
+			controls.append(
+				InlineKeyboardButton(
+					text=tr.t("bot.browser_btn_configure", count=len(state.selected_repo_ids)),
+					callback_data=f"{cb_prefix}:go",
+				)
 			)
+		done_btn = InlineKeyboardButton(
+			text=tr.t("bot.browser_btn_multi_off"),
+			callback_data=f"{cb_prefix}:ms:{owner_idx}:{state.page}",
 		)
-		if back_cb:
-			nav_row.append(InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data=back_cb))
-		rows.append(nav_row)
+		if back_cb is None:
+			controls.append(done_btn)
+			rows.append(controls)
+		elif len(controls) <= 1:
+			controls.append(done_btn)
+			controls.append(InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data=back_cb))
+			rows.append(controls)
+		else:
+			rows.append(controls)
+			rows.append([done_btn, InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data=back_cb)])
 		return rows
 
 	mode_btn = InlineKeyboardButton(

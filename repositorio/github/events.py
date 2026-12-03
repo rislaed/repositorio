@@ -185,6 +185,7 @@ def _parse_pull_request(payload: dict) -> PullRequestEvent | None:
 		merged_by=merged_by,
 		url=pr.get("html_url", ""),
 		draft=bool(pr.get("draft", False)),
+		description=str(pr.get("body") or ""),
 		requested_reviewers=requested_reviewers,
 	)
 

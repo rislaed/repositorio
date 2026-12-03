@@ -84,6 +84,7 @@ class PullRequestEvent:
 	merged_by: UserInfo | None = None
 	url: str = ""
 	draft: bool = False
+	description: str = ""
 	requested_reviewers: list[str] = field(default_factory=list)
 
 

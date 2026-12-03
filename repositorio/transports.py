@@ -474,16 +474,23 @@ def build_event_keyboard(
 	if not buttons:
 		return None
 
-	keyboard_rows: list[list[InlineKeyboardButton]] = [buttons]
 	if diff_expanded and has_diff:
-		row2: list[InlineKeyboardButton] = []
-		if diff_total > 1:
-			row2.append(InlineKeyboardButton(text="◀", callback_data=DIFF_PREV_CALLBACK_DATA))
-			row2.append(InlineKeyboardButton(text=f"{(diff_page % diff_total) + 1}/{diff_total}", callback_data=DIFF_NOOP_CALLBACK_DATA))
-			row2.append(InlineKeyboardButton(text="▶", callback_data=DIFF_NEXT_CALLBACK_DATA))
 		pin_key = "cards.actions.diff_unpin" if diff_pinned else "cards.actions.diff_pin"
-		row2.append(InlineKeyboardButton(text=tr.t(pin_key), callback_data=DIFF_PIN_CALLBACK_DATA))
-		keyboard_rows.append(row2)
+		pin_btn = InlineKeyboardButton(text=tr.t(pin_key), callback_data=DIFF_PIN_CALLBACK_DATA)
+		if diff_total > 1:
+			row2: list[InlineKeyboardButton] = [
+				InlineKeyboardButton(text="◀", callback_data=DIFF_PREV_CALLBACK_DATA),
+				InlineKeyboardButton(text=f"{(diff_page % diff_total) + 1}/{diff_total}", callback_data=DIFF_NOOP_CALLBACK_DATA),
+				InlineKeyboardButton(text="▶", callback_data=DIFF_NEXT_CALLBACK_DATA),
+				pin_btn,
+			]
+			keyboard_rows: list[list[InlineKeyboardButton]] = [buttons, row2]
+		else:
+			insert_at = max(0, len(buttons) - 1) if buttons[-1].callback_data == DIFF_TOGGLE_CALLBACK_DATA else len(buttons)
+			buttons.insert(insert_at, pin_btn)
+			keyboard_rows = [buttons]
+	else:
+		keyboard_rows = [buttons]
 
 	return InlineKeyboardMarkup(inline_keyboard=keyboard_rows)
 
@@ -498,6 +505,7 @@ class PreviewEntry:
 	description: str
 	target_url: str
 	created_at: float
+	site_name: str = ""
 
 
 def detect_preview_image_meta(image_bytes: bytes) -> tuple[str, str, int | None, int | None]:
@@ -636,6 +644,7 @@ class PreviewStore:
 		*,
 		title: str = "",
 		description: str = "",
+		site_name: str = "",
 		target_url: str = "",
 	) -> str:
 		now = time.monotonic()
@@ -656,6 +665,7 @@ class PreviewStore:
 			description=description,
 			target_url=target_url,
 			created_at=now,
+			site_name=site_name,
 		)
 		return token
 
@@ -665,14 +675,23 @@ class PreviewStore:
 		*,
 		title: str = "",
 		description: str = "",
+		site_name: str = "",
 		target_url: str = "",
 	) -> str:
-		token = self.put(image_bytes, title=title, description=description, target_url=target_url)
+		token = self.put(
+			image_bytes,
+			title=title,
+			description=description,
+			site_name=site_name,
+			target_url=target_url,
+		)
 		if self._db is not None:
 			entry = self._entries.get(token)
 			stored_bytes = entry.image_bytes if entry is not None else image_bytes
 			try:
-				await self._db.save_preview_entry(token, stored_bytes, title, description, target_url)
+				await self._db.save_preview_entry(
+					token, stored_bytes, title, description, target_url, site_name=site_name,
+				)
 			except Exception:
 				log.debug("Failed to persist preview entry %s", token, exc_info=True)
 		return token
@@ -703,7 +722,7 @@ class PreviewStore:
 		row = await self._db.get_preview_entry(token)
 		if row is None:
 			return None
-		image_bytes, title, description, target_url, _created_wall = row
+		image_bytes, title, description, site_name, target_url, _created_wall = row
 		entry = PreviewEntry(
 			token=token,
 			image_bytes=image_bytes,
@@ -711,6 +730,7 @@ class PreviewStore:
 			description=description,
 			target_url=target_url,
 			created_at=time.monotonic(),
+			site_name=site_name,
 		)
 		while len(self._entries) >= self._max_size:
 			self._entries.popitem(last=False)
@@ -735,55 +755,85 @@ class PreviewStore:
 			del self._entries[k]
 
 
-def _truncate_og(text: str, limit: int = 76) -> str:
-	first_line = (text or "").splitlines()[0].strip() if text else ""
-	if len(first_line) <= limit:
-		return first_line
-	return first_line[:limit].rstrip() + "..."
+def _join_og_text(*parts: str, limit: int = 240) -> str:
+	cleaned = [" ".join((p or "").split()) for p in parts if p and p.strip()]
+	combined = " — ".join(cleaned)
+	if len(combined) <= limit:
+		return combined
+	cut = combined[:limit].rstrip()
+	if " " in cut and len(cut) > 20:
+		cut = cut.rsplit(" ", 1)[0].rstrip()
+	return f"{cut}..."
 
 
-def build_event_og_title(event: RepositoryEvent, tr: Translator) -> str:
-	"""Build a native GitHub/GitLab-style og:title summarizing the event for link_preview."""
+def build_event_og_metadata(event: RepositoryEvent, tr: Translator) -> tuple[str, str]:
+	"""Return ``(site_name, title)`` OpenGraph metadata for ``link_preview`` without ``og:description``."""
+	is_gl = event.platform == "gitlab"
 	if isinstance(event, PushEvent):
 		if len(event.commits) == 1:
 			commit = event.commits[0]
 			sha = (commit.sha or event.after_sha)[:8]
-			msg = _truncate_og(commit.message, 76)
-			if msg and sha and _is_real_sha(sha):
-				return f"{msg} ({sha})"
-			return msg or sha or event.repository
+			sha_ok = _is_real_sha(sha)
+			site = f"Commit {sha} · {event.repository}" if sha_ok else event.repository
+			body_text = _join_og_text(commit.message, commit.description, limit=240)
+			if body_text and sha_ok:
+				title = f"{body_text} ({sha})"
+			else:
+				title = body_text or sha or event.repository
+			return site, title
 		count_label = tr.plural("commit", len(event.commits))
 		sha = event.after_sha[:8] if _is_real_sha(event.after_sha) else ""
-		first_msg = _truncate_og(event.commits[0].message, 52) if event.commits else ""
+		site = f"{event.branch} · {event.repository}" if event.branch else event.repository
+		first_msg = _join_og_text(event.commits[0].message, event.commits[0].description, limit=180) if event.commits else ""
 		head = f"{count_label} ({event.branch})" if event.branch else count_label
 		if first_msg and sha:
-			return f"{head}: {first_msg} ({sha})"
-		if first_msg:
-			return f"{head}: {first_msg}"
-		return f"{head} ({sha})" if sha else head
+			title = f"{head}: {first_msg} ({sha})"
+		elif first_msg:
+			title = f"{head}: {first_msg}"
+		else:
+			title = f"{head} ({sha})" if sha else head
+		return site, title
 	if isinstance(event, PullRequestEvent):
-		prefix = "[Draft] " if event.draft else ""
-		title = _truncate_og(event.title, 76)
-		return f"{prefix}{title} (#{event.number})" if title else f"{prefix}#{event.number}"
+		ref_lbl = f"{'MR' if is_gl else 'PR'} #{event.number}" if event.number else ("MR" if is_gl else "PR")
+		site = f"{ref_lbl} · {event.repository}"
+		raw_title = event.title or ""
+		full_text = _join_og_text(raw_title, event.description, limit=240)
+		title = f"{full_text} (#{event.number})" if full_text else f"#{event.number}"
+		return site, title
 	if isinstance(event, CommentEvent):
-		body = _truncate_og(event.body, 64)
 		ctx = f"#{event.context_ref}" if event.context_type == "pull_request" else event.context_ref[:8]
+		site = f"{ctx} · {event.repository}" if ctx else event.repository
+		body = _join_og_text(event.body, limit=200)
 		author = f"@{event.author.username}" if event.author.username else ""
 		prefix = f"{author}: " if author else ""
 		suffix = f" ({ctx})" if ctx else ""
-		return f"{prefix}{body}{suffix}".strip() or event.repository
+		title = f"{prefix}{body}{suffix}".strip() or event.repository
+		return site, title
 	if isinstance(event, ReleaseEvent):
+		site = f"Release {event.tag} · {event.repository}" if event.tag else event.repository
 		prefix = "[Pre-release] " if event.prerelease else ""
 		if event.name and event.name != event.tag:
-			return f"{prefix}{_truncate_og(event.name, 64)} ({event.tag})"
-		return f"{prefix}{event.tag or event.repository}"
+			rel_text = _join_og_text(event.name, event.body, limit=220)
+			title = f"{prefix}{rel_text} ({event.tag})"
+		else:
+			body_text = _join_og_text(event.body, limit=200)
+			base_lbl = event.tag or event.repository
+			title = f"{prefix}{base_lbl} — {body_text}" if body_text else f"{prefix}{base_lbl}"
+		return site, title
 	if isinstance(event, CIStatusEvent):
 		status_map = {"success": "passed", "failure": "failed", "pending": "running", "canceled": "canceled"}
 		status_key = status_map.get(event.status, "running")
 		status_text = tr.t(f"cards.ci.{status_key}")
 		branch = f" ({event.branch})" if event.branch else ""
-		return f"{status_text}: {event.pipeline_name}{branch}"
-	return event.repository
+		dur = f" · {event.duration_seconds}s" if event.duration_seconds else ""
+		title = f"{status_text}: {event.pipeline_name}{branch}{dur}"
+		return f"CI · {event.repository}", title
+	return event.repository, event.repository
+
+
+def build_event_og_title(event: RepositoryEvent, tr: Translator) -> str:
+	"""Build a native GitHub/GitLab-style og:title summarizing the event for link_preview."""
+	return build_event_og_metadata(event, tr)[1]
 
 
 def png_to_webp_sticker(image_bytes: bytes) -> bytes:
@@ -902,7 +952,7 @@ def _build_link_preview_summary(event: RepositoryEvent, tr: Translator | None = 
 			diff_lbl = tr.t("cards.actions.compare") if tr is not None else "🔍"
 			diff_part = _plain_link(diff_lbl, diff_url)
 		if branch_str and diff_part:
-			return _with_repo(f"{branch_str} ({diff_part})")
+			return _with_repo(f"{branch_str} {diff_part}")
 		return _with_repo(branch_str or diff_part)
 
 	if isinstance(event, CommentEvent):
@@ -1026,7 +1076,7 @@ def build_event_text_message(
 			ctx_title_esc = escape(event.context_title)
 			title_href = url or ctx_url
 			lines.append(f'<a href="{escape(title_href)}">{ctx_title_esc}</a>' if title_href else ctx_title_esc)
-		snippet = escape(_truncate_og(event.body, 220))
+		snippet = escape(_join_og_text(event.body, limit=220))
 		lines.append(f"<b>{escape(event.author.display_name)}:</b> {snippet}")
 	elif isinstance(event, ReleaseEvent):
 		rel_lbl = tr.t("cards.release.prerelease" if event.prerelease else "cards.release.released")
@@ -1100,9 +1150,11 @@ async def _edit_telegram_card(
 	if mode == "sticker":
 		return
 	if mode == "link_preview" and preview_store is not None:
+		og_site, og_title = build_event_og_metadata(event, tr)
 		token = await preview_store.put_async(
 			image_bytes,
-			title=build_event_og_title(event, tr),
+			title=og_title,
+			site_name=og_site,
 			target_url=build_event_url(event),
 		)
 		text, lp_opts = build_link_preview_message(
@@ -1811,9 +1863,11 @@ class TelegramTransport:
 			if use_preview:
 				if self._preview_store is None:
 					self._preview_store = PreviewStore(db=self._db)
+				og_site, og_title = build_event_og_metadata(event, tr)
 				token = await self._preview_store.put_async(
 					og_bytes,
-					title=build_event_og_title(event, tr),
+					title=og_title,
+					site_name=og_site,
 					target_url=build_event_url(event),
 				)
 				last_preview_token = token
@@ -2297,53 +2351,91 @@ class NotificationDispatcher:
 		tail_seed = random.randrange(2**31)
 		rendered_cache: dict[tuple[str, str], bytes] = {}
 		receipts: list[SentNotification] = []
+		deferred_lp_subs: list[Subscription] = []
+		defer_pr_merge = (
+			subs_override is None
+			and isinstance(event, PullRequestEvent)
+			and event.action == "opened"
+			and event.mergeable is None
+		)
+		skip_pending_ci = (
+			subs_override is None
+			and isinstance(event, CIStatusEvent)
+			and event.status == "pending"
+		)
+
 		for sub in matched:
-			sub_lang = (sub.lang or DEFAULT_LANGUAGE).lower()
-			sub_size = (sub.card_size or DEFAULT_CARD_SIZE_MODE).lower()
-			cache_key = (sub_lang, sub_size)
-			if cache_key not in rendered_cache:
-				try:
-					rendered_cache[cache_key] = render_event(
-						event, avatars, tail_rng=random.Random(tail_seed),
-						lang=sub_lang, show_diff=False, min_size_mode=sub_size,
-					)
-				except Exception as exc:
-					log.exception("Failed to render event card for %s", event.repository)
-					errors.append(f"Render error: {exc}")
-					return [], filtered_count, errors
+			is_lp_sub = sub.transport == "telegram" and (sub.delivery_mode == "link_preview" or sub.link_preview)
+			if is_lp_sub and skip_pending_ci:
+				log.debug("Skipping pending CI link_preview delivery for subscription #%d until completion", sub.id)
+				continue
+			if is_lp_sub and defer_pr_merge:
+				deferred_lp_subs.append(sub)
+				continue
 
-			image_bytes = rendered_cache[cache_key]
-			tr = get_translator(sub_lang)
-			transport = self._transports[sub.transport]
-			try:
-				receipt = await _call_with_supported_kwargs(
-					transport.send_photo,
-					sub, image_bytes, event, avatars, tr, tail_seed,
-					min_size_mode=sub_size,
-				)
-				if receipt is not None:
-					if isinstance(receipt, SentNotification):
-						receipt.lang = sub_lang
-						receipt.min_size_mode = sub_size
-					receipts.append(receipt)
-				else:
-					err_msg = getattr(transport, "last_error", None) or "send returned no receipt"
-					errors.append(f"#{sub.id} ({sub.transport}): {err_msg}")
-			except Exception as exc:
-				log.exception(
-					"Failed to deliver event card via %s to subscription #%d",
-					sub.transport, sub.id,
-				)
-				errors.append(f"#{sub.id} ({sub.transport}): {exc}")
+			receipt, err = await self._deliver_one(
+				sub, event, avatars, tail_seed, rendered_cache,
+			)
+			if receipt is not None:
+				receipts.append(receipt)
+			elif err:
+				errors.append(err)
 
-		if isinstance(event, PullRequestEvent) and event.action == "opened" and event.mergeable is None and receipts:
+		if isinstance(event, PullRequestEvent) and event.action == "opened" and event.mergeable is None and (receipts or deferred_lp_subs):
 			task = asyncio.create_task(
-				self.poll_mergeability_and_update(event, avatars, DEFAULT_LANGUAGE, receipts)
+				self.poll_mergeability_and_update(
+					event, avatars, DEFAULT_LANGUAGE, receipts,
+					deferred_subs=deferred_lp_subs, tail_seed=tail_seed,
+				)
 			)
 			self._bg_tasks.add(task)
 			task.add_done_callback(self._bg_tasks.discard)
 
 		return receipts, filtered_count, errors
+
+	async def _deliver_one(
+		self,
+		sub: Subscription,
+		event: RepositoryEvent,
+		avatars: dict[str, object],
+		tail_seed: int,
+		rendered_cache: dict[tuple[str, str], bytes],
+	) -> tuple[SentNotification | None, str | None]:
+		sub_lang = (sub.lang or DEFAULT_LANGUAGE).lower()
+		sub_size = (sub.card_size or DEFAULT_CARD_SIZE_MODE).lower()
+		cache_key = (sub_lang, sub_size)
+		if cache_key not in rendered_cache:
+			try:
+				rendered_cache[cache_key] = render_event(
+					event, avatars, tail_rng=random.Random(tail_seed),
+					lang=sub_lang, show_diff=False, min_size_mode=sub_size,
+				)
+			except Exception as exc:
+				log.exception("Failed to render event card for %s", event.repository)
+				return None, f"Render error: {exc}"
+
+		image_bytes = rendered_cache[cache_key]
+		tr = get_translator(sub_lang)
+		transport = self._transports[sub.transport]
+		try:
+			receipt = await _call_with_supported_kwargs(
+				transport.send_photo,
+				sub, image_bytes, event, avatars, tr, tail_seed,
+				min_size_mode=sub_size,
+			)
+			if receipt is not None:
+				if isinstance(receipt, SentNotification):
+					receipt.lang = sub_lang
+					receipt.min_size_mode = sub_size
+				return receipt, None
+			err_msg = getattr(transport, "last_error", None) or "send returned no receipt"
+			return None, f"#{sub.id} ({sub.transport}): {err_msg}"
+		except Exception as exc:
+			log.exception(
+				"Failed to deliver event card via %s to subscription #%d",
+				sub.transport, sub.id,
+			)
+			return None, f"#{sub.id} ({sub.transport}): {exc}"
 
 	async def dispatch(self, event: RepositoryEvent) -> list[SentNotification]:
 		"""Filter matching bindings, render card once, send via each binding's transport."""
@@ -2360,8 +2452,11 @@ class NotificationDispatcher:
 		retry_delays: tuple[int | float, ...] = MERGEABILITY_RETRY_DELAYS,
 		status_fetcher: Callable[[str, str, int], Awaitable[bool | None]] = fetch_mergeable_status,
 		min_size_mode: str = "auto",
+		deferred_subs: list[Subscription] | tuple[Subscription, ...] = (),
+		tail_seed: int = 0,
 	) -> bool:
-		"""Poll PR mergeability while None and update delivered cards across all transports."""
+		"""Poll PR mergeability while None, edit immediate cards, and send deferred link_preview cards."""
+		resolved = False
 		for delay in retry_delays:
 			await asyncio.sleep(delay)
 			mergeable = await status_fetcher(event.platform, event.repository, event.number)
@@ -2369,6 +2464,10 @@ class NotificationDispatcher:
 				continue
 
 			event.mergeable = mergeable
+			resolved = True
+			break
+
+		if resolved and receipts:
 			updated_cache: dict[tuple[str, str], bytes] = {}
 			for receipt in receipts:
 				transport = self._transports.get(receipt.transport)
@@ -2388,9 +2487,13 @@ class NotificationDispatcher:
 					await transport.edit_photo(receipt, updated_cache[r_key], event, tr)
 				except Exception:
 					log.exception("Failed to edit %s card (msg %s)", receipt.transport, receipt.message_id)
-			return True
 
-		return False
+		if deferred_subs:
+			deferred_cache: dict[tuple[str, str], bytes] = {}
+			for sub in deferred_subs:
+				await self._deliver_one(sub, event, avatars, tail_seed, deferred_cache)
+
+		return resolved
 
 	async def close(self) -> None:
 		for task in list(self._bg_tasks):

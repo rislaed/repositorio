@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 import asyncio
+from dataclasses import replace
 import hashlib
 import hmac
 import json
@@ -511,7 +512,9 @@ def test_event_browser_urls_inline_keyboard_and_diff_slicer():
 	]
 	kb_push_exp = build_event_keyboard(gl_push, get_translator("ru"), diff_expanded=True)
 	assert kb_push_exp is not None
-	assert kb_push_exp.inline_keyboard[0][-1].text == "✖️"
+	assert len(kb_push_exp.inline_keyboard) == 1
+	assert kb_push_exp.inline_keyboard[0][-2].text == "📌"
+	assert kb_push_exp.inline_keyboard[0][-1].text == "❌"
 
 	gl_rel = ReleaseEvent(
 		repository="group/proj",
@@ -610,7 +613,7 @@ async def test_single_diff_controller_toggle_timer_and_premature_collapse():
 	assert await ctrl.toggle(bot, 100, 200) is True
 	assert len(edits) == 1
 	assert edits[0][2] != collapsed_png
-	assert edits[0][3].inline_keyboard[0][-1].text == "✖️"
+	assert edits[0][3].inline_keyboard[0][-1].text == "❌"
 
 	await asyncio.sleep(0.16)
 	assert len(edits) == 2
@@ -1937,7 +1940,7 @@ async def test_telegram_link_preview_mode_and_opengraph_routes(tmp_path):
 		await asyncio.sleep(0.14)
 		assert len(edited_msgs) == 2
 
-		# 4. Verify OpenGraph HTML (single-line title without og:site_name), 302 redirect, and PNG HTTP endpoints
+		# 4. Verify OpenGraph HTML (event og:site_name, no og:description, 302 redirect, PNG HTTP endpoints)
 		app = create_webhook_app(db, dispatcher, preview_store=store)
 		async with TestClient(TestServer(app)) as client:
 			og_resp = await client.get(f"/p/{token}", headers={"User-Agent": "TelegramBot (like TwitterBot)"})
@@ -1948,7 +1951,9 @@ async def test_telegram_link_preview_mode_and_opengraph_routes(tmp_path):
 			assert 'property="og:image:width"' in og_html
 			assert 'property="og:image:height"' in og_html
 			assert f'<meta property="og:url" content="https://repositorio.inner-core.org/p/{token}"' in og_html
-			assert 'property="og:site_name"' not in og_html
+			assert '<meta property="og:site_name" content="Commit 2222222 · rislaed/repositorio"' in og_html
+			assert 'property="og:description"' not in og_html
+			assert 'name="twitter:description"' not in og_html
 			assert '<meta property="og:title" content="feat: link preview (2222222)"' in og_html
 			assert f'<meta property="og:image:secure_url" content="https://repositorio.inner-core.org/p/{token}.png"' in og_html
 			assert '<meta name="twitter:title" content="feat: link preview (2222222)"' in og_html
@@ -2005,7 +2010,9 @@ async def test_telegram_link_preview_mode_and_opengraph_routes(tmp_path):
 				)
 			],
 		)
-		assert build_event_og_title(long_commit, tr_ru).endswith("... (bec85117)")
+		assert build_event_og_title(long_commit, tr_ru) == (
+			"Default block sources are no longer rebuilt from the old level when leaving a world cleanly (bec85117)"
+		)
 
 		multi_push = PushEvent(
 			repository="rislaed/repositorio",
@@ -3461,8 +3468,9 @@ async def test_compact_ui_layouts_and_repo_delete_flow(tmp_path):
 		bm_state = settings_cmd.get_browser_state(10, 2085149796, "cfg_bms")
 		bm_state.selected_repo_ids.add(sub_id)
 		_, bm_sel_markup = await settings_cmd.build_bindings_multiselect_view(db, tr_ru, chat_id=10, user_id=2085149796)
-		assert [b.callback_data for b in bm_sel_markup.inline_keyboard[-1]] == ["cfg:bm:all:0", "cfg:home"]
+		assert [b.callback_data for b in bm_sel_markup.inline_keyboard[-1]] == ["cfg:bm:all:0", "cfg:bm:go", "cfg:home"]
 		assert bm_sel_markup.inline_keyboard[-1][0].text == tr_ru.t("bot.browser_btn_none_here")
+		assert bm_sel_markup.inline_keyboard[-1][0].text.startswith("❌ ")
 
 		# 6. Delete repo confirmation & confirm callback removes repo from DB
 		edits = []
@@ -3716,3 +3724,185 @@ def test_github_org_webhook_404_and_personal_user_filtering():
 	finally:
 		gh_enrich._owner_types.clear()
 		gh_enrich._owner_types.update(old_types)
+
+
+@pytest.mark.asyncio
+async def test_draft_dedup_pr_description_og_desc_and_link_preview_deferral(tmp_path):
+	"""GitLab Draft dedup, MR body/commits enrichment & rendering, OG description overflow, no parens on 🔍, and deferred link_preview PR/CI."""
+	import asyncio
+	from repositorio.events import CIStatusEvent, CommitInfo, PullRequestEvent, UserInfo
+	from repositorio.gitlab import enrich as gl_enrich
+	from repositorio.i18n import Translator
+	from repositorio.renderer import render_event
+	from repositorio.transports import (
+		NotificationDispatcher,
+		PreviewStore,
+		TelegramTransport,
+		_build_link_preview_summary,
+		build_event_og_metadata,
+	)
+
+	# 1. GitLab Draft MR deduplicates "Draft:" prefix, preserves description, enriches commits_count & diffs, and renders taller card with description
+	mr = parse_gitlab_event("Merge Request Hook", {
+		"project": {"path_with_namespace": "zheka2304/innercore-1.16"},
+		"user": {"username": "rislaed", "name": "RislaeD", "avatar_url": ""},
+		"object_attributes": {
+			"action": "open",
+			"iid": 105,
+			"title": "Draft: Implemented mouse support for full-keyboard gameplay",
+			"description": "Adds pointer capture and virtual cursor.",
+			"source_branch": "feature/mouse-support",
+			"target_branch": "master",
+			"merge_status": "checking",
+			"draft": True,
+			"url": "https://gitlab.com/zheka2304/innercore-1.16/-/merge_requests/105",
+		},
+	})
+	assert isinstance(mr, PullRequestEvent)
+	assert mr.draft is True
+	assert mr.title == "Draft: Implemented mouse support for full-keyboard gameplay"
+	assert mr.description == "Adds pointer capture and virtual cursor."
+
+	tr_en = Translator("en")
+	site, og_title = build_event_og_metadata(mr, tr_en)
+	assert site == "MR #105 · zheka2304/innercore-1.16"
+	assert og_title == "Draft: Implemented mouse support for full-keyboard gameplay — Adds pointer capture and virtual cursor. (#105)"
+	assert "[Draft]" not in og_title
+
+	# Verify PR link_preview summary places 🔍 cleanly without parentheses
+	summary_html = _build_link_preview_summary(mr, tr_en)
+	assert "diffs\">🔍</a>)" not in summary_html and " <a href=" in summary_html and ">🔍</a>" in summary_html
+
+	# Commit title and description fold into og:title (with clean clamping >240 chars) without og:description
+	long_push = PushEvent(
+		repository="rislaed/repositorio",
+		platform="github",
+		branch="main",
+		forced=False,
+		before_sha="11111111",
+		after_sha="bec851171234",
+		sender=UserInfo("rislaed", "RislaeD", ""),
+		commits=[
+			CommitInfo(
+				sha="bec851171234",
+				message="Default block sources are no longer rebuilt from the old level when leaving a world cleanly",
+				description="Detailed explanation paragraph.",
+				author=UserInfo("rislaed", "RislaeD", ""),
+			)
+		],
+	)
+	p_site, p_title = build_event_og_metadata(long_push, tr_en)
+	assert p_site == "Commit bec85117 · rislaed/repositorio"
+	assert p_title == (
+		"Default block sources are no longer rebuilt from the old level when leaving a world cleanly"
+		" — Detailed explanation paragraph. (bec85117)"
+	)
+
+	# Rendering PR with description produces a taller PNG than without description
+	png_with_desc = render_event(mr, {}, lang="en")
+	mr_no_desc = replace(mr, description="")
+	png_no_desc = render_event(mr_no_desc, {}, lang="en")
+	from PIL import Image
+	import io
+	assert Image.open(io.BytesIO(png_with_desc)).size[1] > Image.open(io.BytesIO(png_no_desc)).size[1]
+
+	# GitLab MR enricher fills commits_count and diff counts via API
+	class _FakeResp:
+		def __init__(self, status: int, body, headers=None):
+			self.status = status
+			self._body = body
+			self.headers = headers or {}
+
+		async def json(self):
+			return self._body
+
+		async def __aenter__(self):
+			return self
+
+		async def __aexit__(self, *args):
+			return False
+
+	class _FakeSession:
+		def get(self, url: str, **kwargs):
+			if url.endswith("/commits?per_page=100"):
+				return _FakeResp(200, [{"id": "a1"}, {"id": "b2"}], {"X-Total": "2"})
+			if url.endswith("/diffs?per_page=100"):
+				return _FakeResp(200, [{"diff": "@@ -1 +1 @@\n-a\n+b\n+c"}])
+			return _FakeResp(200, {"description": mr.description, "detailed_merge_status": "mergeable"})
+
+	await gl_enrich._enrich_pull_request(_FakeSession(), mr)
+	assert mr.commits_count == 2
+	assert mr.files_changed == 1
+	assert mr.additions == 2 and mr.deletions == 1
+	assert mr.mergeable is True
+
+	# 2. Link-preview mode skips pending CI and defers PR with mergeable=None until poll resolves
+	db = Database(tmp_path / "defer_lp.db")
+	await db.initialize()
+	try:
+		repo_id = await db.add_repository("gitlab", "zheka2304/innercore-1.16", "manual", "sec")
+		await db.add_subscription(repo_id, -100111, events="all", delivery_mode="link_preview")
+		await db.add_subscription(repo_id, -100222, events="all", delivery_mode="photo")
+
+		sent_photos = []
+		sent_msgs = []
+		edited_media = []
+
+		class FakeBot:
+			async def send_photo(self, chat_id: int, photo, reply_markup=None, **kwargs):
+				sent_photos.append(chat_id)
+				return SimpleNamespace(message_id=11)
+
+			async def send_message(self, chat_id: int, text: str, link_preview_options=None, reply_markup=None, **kwargs):
+				sent_msgs.append((chat_id, text, link_preview_options))
+				return SimpleNamespace(message_id=22)
+
+			async def edit_message_media(self, chat_id: int, message_id: int, media, reply_markup=None):
+				edited_media.append((chat_id, message_id))
+
+		store = PreviewStore(db=db, base_url="https://repositorio.inner-core.org")
+		tg = TelegramTransport(FakeBot(), preview_store=store, db=db)
+		disp = NotificationDispatcher(db=db, avatar_cache=AvatarCache(), transports={"telegram": tg})
+
+		# Pending CI -> sent ONLY to photo chat (-100222), skipped for link_preview (-100111)
+		ci_pending = CIStatusEvent(
+			repository="zheka2304/innercore-1.16", platform="gitlab",
+			context_type="commit", context_ref="1234abcd", branch="master",
+			status="pending", pipeline_name="CI",
+		)
+		await disp.dispatch_detailed(ci_pending)
+		assert sent_photos == [-100222]
+		assert sent_msgs == []
+
+		# Terminal CI -> sent to both!
+		ci_ok = CIStatusEvent(
+			repository="zheka2304/innercore-1.16", platform="gitlab",
+			context_type="commit", context_ref="1234abcd", branch="master",
+			status="success", pipeline_name="CI",
+		)
+		await disp.dispatch_detailed(ci_ok)
+		assert [m[0] for m in sent_msgs] == [-100111]
+
+		# PR opened with mergeable=None -> link_preview deferred in poll_mergeability_and_update, sent once resolved!
+		sent_msgs.clear()
+		sent_photos.clear()
+		pr_pending = PullRequestEvent(
+			repository="zheka2304/innercore-1.16", platform="gitlab", action="opened", number=106,
+			title="Defer link preview PR", source_branch="feat", target_branch="master",
+			author=UserInfo("rislaed", "RislaeD", ""), mergeable=None,
+		)
+		sub_lp = (await db.get_subscriptions_for_repo("zheka2304/innercore-1.16"))[0]
+		async def _fast_fetch(_plat, _repo, _num):
+			return True
+
+		res = await disp.poll_mergeability_and_update(
+			pr_pending, {}, "en", [SentNotification("telegram", "-100222", 11)],
+			retry_delays=(0.0,), status_fetcher=_fast_fetch, deferred_subs=[sub_lp],
+		)
+		assert res is True
+		assert pr_pending.mergeable is True
+		assert len(edited_media) == 1
+		assert [m[0] for m in sent_msgs] == [-100111]
+		await disp.close()
+	finally:
+		await db.close()

@@ -159,6 +159,7 @@ class Database:
 				image_png BLOB NOT NULL,
 				title TEXT NOT NULL DEFAULT '',
 				description TEXT NOT NULL DEFAULT '',
+				site_name TEXT NOT NULL DEFAULT '',
 				target_url TEXT NOT NULL DEFAULT '',
 				chat_id INTEGER,
 				message_id INTEGER,
@@ -318,7 +319,7 @@ class Database:
 		pc_cols_cur = await self._db.execute("PRAGMA table_info(preview_cache)")
 		pc_cols = {row["name"] for row in await pc_cols_cur.fetchall()}
 		if pc_cols:
-			for col_name, col_def in (("chat_id", "INTEGER"), ("message_id", "INTEGER")):
+			for col_name, col_def in (("chat_id", "INTEGER"), ("message_id", "INTEGER"), ("site_name", "TEXT NOT NULL DEFAULT ''")):
 				if col_name not in pc_cols:
 					await self._db.execute(f"ALTER TABLE preview_cache ADD COLUMN {col_name} {col_def}")
 
@@ -1353,22 +1354,24 @@ class Database:
 		description: str,
 		target_url: str,
 		*,
+		site_name: str = "",
 		max_rows: int = 1024,
 	) -> None:
 		"""Persist link_preview PNG & OpenGraph metadata across server restarts."""
 		db = self._ensure_connected()
 		await db.execute(
 			"""
-			INSERT INTO preview_cache (token, image_png, title, description, target_url, created_at)
-			VALUES (?, ?, ?, ?, ?, ?)
+			INSERT INTO preview_cache (token, image_png, title, description, site_name, target_url, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(token) DO UPDATE SET
 				image_png = excluded.image_png,
 				title = excluded.title,
 				description = excluded.description,
+				site_name = excluded.site_name,
 				target_url = excluded.target_url,
 				created_at = excluded.created_at
 			""",
-			(token, image_bytes, title, description, target_url, time.time()),
+			(token, image_bytes, title, description, site_name, target_url, time.time()),
 		)
 		await db.execute(
 			"""
@@ -1401,11 +1404,11 @@ class Database:
 			return None
 		return int(row["chat_id"]), int(row["message_id"])
 
-	async def get_preview_entry(self, token: str) -> tuple[bytes, str, str, str, float] | None:
+	async def get_preview_entry(self, token: str) -> tuple[bytes, str, str, str, str, float] | None:
 		"""Load a persisted preview entry by token."""
 		db = self._ensure_connected()
 		cursor = await db.execute(
-			"SELECT image_png, title, description, target_url, created_at FROM preview_cache WHERE token = ?",
+			"SELECT image_png, title, description, site_name, target_url, created_at FROM preview_cache WHERE token = ?",
 			(token,),
 		)
 		row = await cursor.fetchone()
@@ -1415,6 +1418,7 @@ class Database:
 			bytes(row["image_png"]),
 			str(row["title"]),
 			str(row["description"]),
+			str(row["site_name"]),
 			str(row["target_url"]),
 			float(row["created_at"]),
 		)

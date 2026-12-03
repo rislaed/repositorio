@@ -5,7 +5,7 @@ import random
 
 import cairo
 
-from ..consts import MAX_TITLE_LINES
+from ..consts import MAX_COMMIT_DESC_LINES, MAX_TITLE_LINES
 from ..events import PullRequestEvent
 from ..i18n import get_translator
 from .components import (
@@ -29,7 +29,7 @@ from .components import (
 	resolve_card_height,
 	set_font,
 )
-from .markdown import draw_markdown_block, measure_markdown_block
+from .markdown import draw_markdown_block, measure_markdown_block, measure_markdown_overflow
 from .theme import (
 	ACCENT_BAR_WIDTH,
 	ACCENT_PR_CLOSED,
@@ -88,13 +88,21 @@ def render_pull_request_card(
 	if ph == 0:
 		ph = 26.0
 
+	desc_line_h = LINE_HEIGHT_BODY - 2
 	title_h = measure_card_title(event.title, content_w)
+	desc_h = 0.0
+	if event.description:
+		desc_h, _, _ = measure_markdown_overflow(
+			event.description, content_w, MAX_COMMIT_DESC_LINES,
+			FONT_SIZE_SMALL, desc_line_h,
+		)
 
 	raw_height = (
 		CARD_PADDING
 		+ HEADER_HEIGHT
 		+ SECTION_GAP + ph
 		+ SECTION_GAP + title_h
+		+ (ELEMENT_GAP + desc_h if desc_h > 0 else 0)
 		+ SECTION_GAP + AVATAR_RENDER_SIZE
 		+ FOOTER_META_GAP + LINE_HEIGHT_BODY
 		+ CARD_PADDING
@@ -142,9 +150,19 @@ def render_pull_request_card(
 	)
 	y += ph
 
-	# --- Title (up to 2 lines, Markdown supported) ---
+	# --- Title (up to 2 lines, Markdown supported) + optional description ---
 	y += SECTION_GAP
 	y += draw_card_title(ctx, x_start, y, event.title, content_w)
+	if desc_h > 0:
+		y += ELEMENT_GAP
+		set_font(ctx, FONT_FAMILY, FONT_SIZE_SMALL)
+		desc_ascent = ctx.font_extents()[0]
+		y += draw_markdown_block(
+			ctx, x_start, y + desc_ascent,
+			event.description, content_w, MAX_COMMIT_DESC_LINES,
+			FONT_SIZE_SMALL, desc_line_h, TEXT_SECONDARY,
+			fade_on_overflow=True,
+		)
 
 	# --- Footer anchored near bottom of card ---
 	footer_top = height - CARD_PADDING - LINE_HEIGHT_BODY - FOOTER_META_GAP - AVATAR_RENDER_SIZE

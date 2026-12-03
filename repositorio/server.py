@@ -145,6 +145,8 @@ async def handle_preview_page(request: web.Request) -> web.Response:
 		if raw_desc and raw_desc != raw_title
 		else ""
 	)
+	raw_site = (getattr(entry, "site_name", "") or "").strip()
+	site_meta = f'<meta property="og:site_name" content="{escape(raw_site)}">' if raw_site else ""
 	mime, _, w, h = detect_preview_image_meta(entry.image_bytes)
 	dims_meta = (
 		f'<meta property="og:image:width" content="{w}">'
@@ -162,6 +164,7 @@ async def handle_preview_page(request: web.Request) -> web.Response:
 		'<meta charset="utf-8">'
 		f"<title>{title}</title>"
 		'<meta property="og:type" content="website">'
+		f"{site_meta}"
 		f'<meta property="og:url" content="{escape(preview_url)}">'
 		f'<meta property="og:title" content="{title}">'
 		f"{desc_meta}"

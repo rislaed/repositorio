@@ -8,7 +8,7 @@ from urllib.parse import quote
 import aiohttp
 
 from ..consts import AVATAR_DOWNLOAD_SIZE, GITLAB_BOT_TOKEN, GITLAB_URL, MAX_COMMITS_HEAD, MAX_COMMITS_TAIL
-from ..events import CommentEvent, CommitInfo, FileDiff, PushEvent, ReleaseEvent, RepositoryEvent, UserInfo
+from ..events import CommentEvent, CommitInfo, FileDiff, PullRequestEvent, PushEvent, ReleaseEvent, RepositoryEvent, UserInfo
 from ..utils.avatars import gravatar_avatar_url
 from ..utils.text import split_commit_message
 
@@ -333,11 +333,73 @@ async def fetch_gitlab_commit_push(project_full_name: str, commit_sha: str) -> P
 	)
 
 
+async def _enrich_pull_request(session: aiohttp.ClientSession, event: PullRequestEvent) -> None:
+	if not event.number or not event.repository:
+		return
+	encoded_proj = quote(event.repository, safe="")
+	base = f"{_API_BASE}/projects/{encoded_proj}/merge_requests/{event.number}"
+
+	async def _fetch_mr_commits_count() -> None:
+		if event.commits_count > 0:
+			return
+		url = f"{base}/commits?per_page=100"
+		try:
+			async with session.get(url, headers=_gitlab_headers(authenticated=True), timeout=aiohttp.ClientTimeout(total=8)) as resp:
+				if resp.status in (401, 403) and GITLAB_BOT_TOKEN:
+					async with session.get(url, headers=_gitlab_headers(authenticated=False), timeout=aiohttp.ClientTimeout(total=8)) as anon_resp:
+						if anon_resp.status == 200:
+							total_hdr = anon_resp.headers.get("X-Total", "")
+							data = await anon_resp.json()
+							event.commits_count = int(total_hdr) if total_hdr.isdigit() else (len(data) if isinstance(data, list) else 0)
+							return
+				if resp.status == 200:
+					total_hdr = resp.headers.get("X-Total", "")
+					data = await resp.json()
+					event.commits_count = int(total_hdr) if total_hdr.isdigit() else (len(data) if isinstance(data, list) else 0)
+		except Exception:
+			log.debug("GitLab MR commits fetch failed for %s!%d", event.repository, event.number, exc_info=True)
+
+	async def _fetch_mr_diffs() -> None:
+		if event.files_changed > 0 or event.additions > 0 or event.deletions > 0:
+			return
+		diffs = await _fetch_json(session, f"{base}/diffs?per_page=100")
+		if isinstance(diffs, list) and diffs:
+			event.files_changed = len(diffs)
+			total_add = 0
+			total_del = 0
+			for item in diffs:
+				if isinstance(item, dict):
+					f_add, f_del = _count_patch_changes(str(item.get("diff") or ""))
+					total_add += f_add
+					total_del += f_del
+			event.additions = total_add
+			event.deletions = total_del
+
+	async def _fetch_mr_details() -> None:
+		if event.description and (event.action != "opened" or event.mergeable is not None):
+			return
+		mr_data = await _fetch_json(session, base)
+		if isinstance(mr_data, dict):
+			if not event.description and mr_data.get("description"):
+				event.description = str(mr_data["description"])
+			if event.action == "opened" and event.mergeable is None:
+				status = mr_data.get("detailed_merge_status") or mr_data.get("merge_status")
+				if status in ("can_be_merged", "mergeable"):
+					event.mergeable = True
+				elif status in ("cannot_be_merged", "conflict", "cannot_be_merged_recheck"):
+					event.mergeable = False
+
+	await asyncio.gather(_fetch_mr_commits_count(), _fetch_mr_diffs(), _fetch_mr_details())
+
+
 async def enrich_gitlab_event(event: RepositoryEvent, payload: dict | None = None) -> None:
-	"""Fill commit diff stats, patches, comment context/replies, and avatars omitted from GitLab payloads."""
+	"""Fill commit diff stats, patches, MR counts/diffs/body, comment context/replies, and avatars omitted from GitLab payloads."""
 	if isinstance(event, PushEvent):
 		async with aiohttp.ClientSession() as session:
 			await _enrich_push(session, event)
+	elif isinstance(event, PullRequestEvent):
+		async with aiohttp.ClientSession() as session:
+			await _enrich_pull_request(session, event)
 	elif isinstance(event, CommentEvent):
 		async with aiohttp.ClientSession() as session:
 			await _enrich_comment(session, event, payload or {})

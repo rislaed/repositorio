@@ -872,7 +872,7 @@ def test_discord_webhook_validation_and_masking():
 		id=13, repo_id=1, transport="telegram",
 		target="-100123456", label="", events="all", branch_filter="*",
 	)
-	assert mask_subscription_target(tg_sub) == "Telegram · -100123456"
+	assert mask_subscription_target(tg_sub) == "Telegram, -100123456"
 
 
 async def test_discord_transport_sends_pure_png_no_buttons_no_text():

@@ -231,7 +231,7 @@ async def build_repo_detail_view(
 			)
 			sub_btns.append(
 				InlineKeyboardButton(
-					text=f"#{sub.id} · {masked}",
+					text=f"#{sub.id}, {masked}",
 					callback_data=f"cfg:sub:{sub.id}",
 				)
 			)
@@ -390,7 +390,7 @@ async def build_bindings_multiselect_view(
 		masked = mask_subscription_target(sub, chat_titles)
 		rows.append([
 			InlineKeyboardButton(
-				text=f"{icon}#{sub.id} · {repo.full_name} → {masked}",
+				text=f"{icon}#{sub.id}, {repo.full_name} → {masked}",
 				callback_data=f"cfg:bm:tog:{sub.id}:{page}",
 			)
 		])
@@ -597,7 +597,7 @@ async def cmd_bindings(message: Message):
 		)
 		buttons.append([
 			InlineKeyboardButton(
-				text=f"⚙️ #{sub.id} · {repo.full_name} → {masked}",
+				text=f"⚙️ #{sub.id}, {repo.full_name} → {masked}",
 				callback_data=f"cfg:sub:{sub.id}",
 			)
 		])

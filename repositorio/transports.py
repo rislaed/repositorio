@@ -130,19 +130,19 @@ def mask_subscription_target(
 ) -> str:
 	"""Return a human-readable label for a binding without leaking webhook secrets or raw numeric IDs."""
 	if sub.transport == "discord":
-		prefix = f"{sub.label} · " if sub.label else ""
+		prefix = f"{sub.label}, " if sub.label else ""
 		parsed = parse_discord_webhook_url(sub.target)
 		if parsed:
 			_, webhook_id, _, _ = parsed
-			return f"Discord · {prefix}...{webhook_id[-4:]}"
-		return f"Discord · {prefix}webhook"
+			return f"Discord, {prefix}...{webhook_id[-4:]}"
+		return f"Discord, {prefix}webhook"
 
 	resolved_name = sub.label
 	if not resolved_name and chat_titles and sub.chat_id is not None:
 		resolved_name = chat_titles.get(sub.chat_id, "")
 	base = resolved_name or sub.target
-	topic_suffix = f" · #{sub.thread_title or sub.thread_id}" if sub.thread_id > 0 else ""
-	return f"Telegram · {base}{topic_suffix}"
+	topic_suffix = f", #{sub.thread_title or sub.thread_id}" if sub.thread_id > 0 else ""
+	return f"Telegram, {base}{topic_suffix}"
 
 
 def get_event_paths(event: RepositoryEvent) -> list[str]:
@@ -919,7 +919,7 @@ def _build_link_preview_summary(event: RepositoryEvent, tr: Translator | None = 
 					parts.append(_plain_link(f"#{pr_num}", _pr_url(base, is_gl, pr_num)))
 		if not parts and compare_part:
 			return _with_repo(compare_part)
-		return _with_repo(" · ".join(parts))
+		return _with_repo(", ".join(parts))
 
 	if isinstance(event, PullRequestEvent):
 		src = _plain_link(event.source_branch, _branch_url(base, is_gl, event.source_branch)) if event.source_branch else ""
@@ -943,7 +943,7 @@ def _build_link_preview_summary(event: RepositoryEvent, tr: Translator | None = 
 				parts.append(_plain_link(f"#{event.context_ref}", _pr_url(base, is_gl, event.context_ref)))
 			elif _is_real_sha(event.context_ref):
 				parts.append(_plain_link(event.context_ref[:8], _commit_url(base, is_gl, event.context_ref)))
-		return _with_repo(" · ".join(parts))
+		return _with_repo(", ".join(parts))
 
 	if isinstance(event, ReleaseEvent):
 		branch_part = _plain_link(event.branch, _branch_url(base, is_gl, event.branch)) if event.branch else ""
@@ -961,7 +961,7 @@ def _build_link_preview_summary(event: RepositoryEvent, tr: Translator | None = 
 				parts.append(_plain_link(f"#{event.context_ref}", _pr_url(base, is_gl, event.context_ref)))
 			elif _is_real_sha(event.context_ref):
 				parts.append(_plain_link(event.context_ref[:8], _commit_url(base, is_gl, event.context_ref)))
-		return _with_repo(" · ".join(parts))
+		return _with_repo(", ".join(parts))
 
 	return repo_part
 
@@ -1008,7 +1008,7 @@ def build_event_text_message(
 
 	if isinstance(event, PushEvent):
 		branch_url = _branch_url(base, is_gl, event.branch) if base and event.branch else ""
-		branch_part = f" · {_link_or_code(event.branch, branch_url)}" if event.branch else ""
+		branch_part = f", {_link_or_code(event.branch, branch_url)}" if event.branch else ""
 		lines.append(f"📦 <b>{repo_esc}</b>{branch_part}")
 		action = tr.t("cards.push.force_pushed" if event.forced else "cards.push.pushed")
 		if len(event.commits) == 1:
@@ -1024,7 +1024,7 @@ def build_event_text_message(
 				lines.append(f"{headline} ({sha_badge})")
 			lines.append(f"{escape(c.author.display_name)} {escape(action)}")
 		else:
-			lines.append(f"{escape(event.sender.display_name)} {escape(action)} · {tr.plural('commit', len(event.commits))}")
+			lines.append(f"{escape(event.sender.display_name)} {escape(action)}, {tr.plural('commit', len(event.commits))}")
 			for c in event.commits[:5]:
 				c_url = _commit_url(base, is_gl, c.sha) if base and _is_real_sha(c.sha) else url
 				lines.append(f"• {_link_or_code(c.sha[:8], c_url)} {escape(c.message)}")
@@ -1036,7 +1036,7 @@ def build_event_text_message(
 		src_url = _branch_url(base, is_gl, event.source_branch) if base and event.source_branch else ""
 		dst_url = _branch_url(base, is_gl, event.target_branch) if base and event.target_branch else ""
 		lines.append(
-			f"🔀 <b>{repo_esc}</b> · {_link_or_code(event.source_branch, src_url)} → {_link_or_code(event.target_branch, dst_url)}"
+			f"🔀 <b>{repo_esc}</b>, {_link_or_code(event.source_branch, src_url)} → {_link_or_code(event.target_branch, dst_url)}"
 		)
 		title_esc = escape(event.title)
 		link_txt = f'<a href="{escape(url)}">#{event.number} {title_esc}</a>' if url else f"#{event.number} {title_esc}"
@@ -1049,8 +1049,8 @@ def build_event_text_message(
 			else url
 		)
 		br_url = _branch_url(base, is_gl, event.context_branch) if base and event.context_branch else ""
-		br = f" · {_link_or_code(event.context_branch, br_url)}" if event.context_branch else ""
-		lines.append(f"💬 <b>{repo_esc}</b> · {_link_or_code(ctx_ref, ctx_url)}{br}")
+		br = f", {_link_or_code(event.context_branch, br_url)}" if event.context_branch else ""
+		lines.append(f"💬 <b>{repo_esc}</b>, {_link_or_code(ctx_ref, ctx_url)}{br}")
 		if event.context_title:
 			ctx_title_esc = escape(event.context_title)
 			title_href = url or ctx_url
@@ -1059,7 +1059,7 @@ def build_event_text_message(
 		lines.append(f"<b>{escape(event.author.display_name)}:</b> {snippet}")
 	elif isinstance(event, ReleaseEvent):
 		rel_lbl = tr.t("cards.release.prerelease" if event.prerelease else "cards.release.released")
-		lines.append(f"🚀 <b>{repo_esc}</b> · {_link_or_code(event.tag, url)}")
+		lines.append(f"🚀 <b>{repo_esc}</b>, {_link_or_code(event.tag, url)}")
 		title_esc = escape(event.name or event.tag)
 		title_part = f'<a href="{escape(url)}">{title_esc}</a>' if url else title_esc
 		lines.append(f"{title_part} — {escape(event.author.display_name)} {escape(rel_lbl)}")
@@ -1068,7 +1068,7 @@ def build_event_text_message(
 		status_txt = tr.t(f"cards.ci.{s_map.get(event.status, 'running')}")
 		icon = {"success": "✅", "failure": "❌", "canceled": "⏹", "pending": "⏳"}.get(event.status, "⏳")
 		br_url = _branch_url(base, is_gl, event.branch) if base and event.branch else ""
-		br = f" · {_link_or_code(event.branch, br_url)}" if event.branch else ""
+		br = f", {_link_or_code(event.branch, br_url)}" if event.branch else ""
 		ctx_part = ""
 		if event.context_ref:
 			ref_lbl = f"#{event.context_ref}" if event.context_type == "pull_request" else event.context_ref[:8]
@@ -1077,7 +1077,7 @@ def build_event_text_message(
 				if base
 				else ""
 			)
-			ctx_part = f" · {_link_or_code(ref_lbl, ref_url)}"
+			ctx_part = f", {_link_or_code(ref_lbl, ref_url)}"
 		lines.append(f"{icon} <b>{repo_esc}</b>{br}{ctx_part}")
 		pipe_part = f'<a href="{escape(url)}">{escape(event.pipeline_name)}</a>' if url else escape(event.pipeline_name)
 		lines.append(f"{pipe_part} — {escape(status_txt)}")

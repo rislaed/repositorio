@@ -13,18 +13,19 @@ from aiogram.types import CallbackQuery, ForceReply, InlineKeyboardButton, Inlin
 
 from ..consts import CARD_SIZE_MODES
 from ..database import Database, Repository, Subscription
-from ..events import CommitInfo, FileDiff, PushEvent, UserInfo
 from ..i18n import Translator, available_locales, get_translator, is_valid_language
 from ..platforms import get_platform
-from ..transports import VALID_EVENTS, mask_subscription_target, parse_discord_webhook_url
+from ..transports import VALID_EVENTS, build_dry_run_event, mask_subscription_target, parse_discord_webhook_url
 from ..utils.restrictions import OwnerOnly
 from .filters_ui import (
 	HasPendingRuleInput,
 	build_batch_detail_view,
 	build_binding_detail_view,
 	format_events_summary,
+	format_test_delivery_summary,
 	handle_filter_callback,
 	handle_pending_rule_input,
+	safe_answer_alert,
 	safe_edit_message,
 	set_batch_session,
 )
@@ -1272,41 +1273,16 @@ async def _handle_test_delivery_callback(
 
 	subs = await _db.get_subscriptions_by_repo_id(repo.id)
 	target_repo = f"{repo.full_name[:-2]}/dry-run" if repo.full_name.endswith("/*") else repo.full_name
-	event = PushEvent(
-		repository=target_repo,
-		platform=repo.platform,
-		branch="main",
-		forced=False,
-		before_sha="0000000000000000000000000000000000000000",
-		after_sha="deadbeef1234567890abcdef1234567890abcdef",
-		commits=[
-			CommitInfo(
-				sha="deadbeef1234567890abcdef1234567890abcdef",
-				message="test: dry-run webhook delivery check",
-				author=UserInfo(username="dry-run", display_name="Dry-Run Test", avatar_url=""),
-				additions=1,
-				deletions=0,
-				files_modified=1,
-				files=[
-					FileDiff(
-						path="README.md",
-						status="modified",
-						additions=1,
-						deletions=0,
-						patch="@@ -1,1 +1,2 @@\n # Repository\n+Dry-run webhook delivery check",
-					)
-				],
-			)
-		],
-		sender=UserInfo(username="dry-run", display_name="Dry-Run Test", avatar_url=""),
-		additions=1,
-		deletions=0,
+	event = build_dry_run_event(target_repo, repo.platform)
+	delivered, filtered, errors = await _dispatcher.dispatch_detailed(event)
+	summary = format_test_delivery_summary(
+		tr,
+		total=len(subs),
+		sent=len(delivered),
+		filtered=filtered,
+		errors=errors,
 	)
-	delivered = await _dispatcher.dispatch(event)
-	if delivered:
-		await callback.answer(tr.t("bot.cfg_test_sent", sent=len(delivered)), show_alert=True)
-	else:
-		await callback.answer(tr.t("bot.cfg_test_filtered", total=len(subs)), show_alert=True)
+	await safe_answer_alert(callback, summary)
 
 
 async def _handle_bindings_multi_callback(

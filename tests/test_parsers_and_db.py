@@ -1927,9 +1927,14 @@ async def test_telegram_link_preview_mode_and_opengraph_routes(tmp_path):
 			og_html = await og_resp.text()
 			assert f"https://repositorio.inner-core.org/p/{token}.png" in og_html
 			assert 'property="og:image"' in og_html
+			assert 'property="og:image:width"' in og_html
+			assert 'property="og:image:height"' in og_html
+			assert f'<meta property="og:url" content="https://repositorio.inner-core.org/p/{token}"' in og_html
+			assert '<meta property="og:site_name" content="Repositorio"' in og_html
 			assert '<meta property="og:title" content="feat: link preview (2222222)"' in og_html
 			assert "<title>feat: link preview (2222222)</title>" in og_html
 			assert 'name="twitter:card" content="summary_large_image"' in og_html
+			assert "<script" not in og_html
 
 			browser_resp = await client.get(
 				f"/p/{token}",
@@ -2913,4 +2918,145 @@ async def test_card_size_setting_auto_default_and_cycle(tmp_path):
 			assert "cfg:cardsize" in cbs
 	finally:
 		settings_cmd.set_database(old_db)
+		await db.close()
+
+
+@pytest.mark.asyncio
+async def test_per_binding_test_delivery_and_discord_error_reporting(tmp_path):
+	"""Single-binding Test Delivery works for Telegram/Discord and surfaces Discord HTTP errors."""
+	from types import SimpleNamespace
+	import aiohttp
+
+	from repositorio.commands import filters_ui
+	from repositorio.commands import settings as settings_cmd
+	from repositorio.i18n import get_translator
+	from repositorio.transports import DiscordTransport, NotificationDispatcher
+	from repositorio.utils.avatars import AvatarCache
+
+	db = Database(tmp_path / "subtest.db")
+	await db.initialize()
+	await db.set_language("ru")
+	tr = get_translator("ru")
+
+	repo_id = await db.add_repository("github", "org/demo", "h_demo", "sec")
+	repo = await db.get_repository_by_id(repo_id)
+	assert repo is not None
+	tg_sub_id = await db.add_subscription(repo.id, -100111, events="all", transport="telegram")
+	dc_sub_id = await db.add_subscription(
+		repo.id,
+		"https://discord.com/api/webhooks/111222333/secret-token",
+		events='["release"]',
+		branch_filter='["master"]',
+		transport="discord",
+	)
+	tg_pair = await db.get_subscription_by_id(tg_sub_id)
+	dc_pair = await db.get_subscription_by_id(dc_sub_id)
+	assert tg_pair is not None and dc_pair is not None
+	_, tg_sub = tg_pair
+	_, dc_sub = dc_pair
+
+	# Both Telegram and Discord detail views expose per-binding subtest button
+	_, tg_markup = filters_ui.build_binding_detail_view(repo, tg_sub, tr, prefix="cfg")
+	_, dc_markup = filters_ui.build_binding_detail_view(repo, dc_sub, tr, prefix="grpcfg")
+	tg_cbs = [b.callback_data for r in tg_markup.inline_keyboard for b in r]
+	dc_cbs = [b.callback_data for r in dc_markup.inline_keyboard for b in r]
+	assert f"cfg:subtest:{tg_sub.id}" in tg_cbs
+	assert f"grpcfg:subtest:{dc_sub.id}" in dc_cbs
+
+	discord_calls: list[tuple[str, str]] = []
+	discord_mode = {"status": 200, "body": '{"id":"999"}', "raise_network": False}
+
+	class FakeDiscordSession:
+		def request(self, method: str, url: str, **kwargs):
+			discord_calls.append((method, url))
+			if discord_mode["raise_network"]:
+				raise aiohttp.ClientConnectionError("proxy tunnel refused")
+
+			class _Resp:
+				status = discord_mode["status"]
+				headers = {}
+
+				async def json(self):
+					return {"id": "999"}
+
+				async def text(self):
+					return "Forbidden by Cloudflare 1010" if self.status == 403 else ""
+
+				async def __aenter__(self):
+					return self
+
+				async def __aexit__(self, *args):
+					return False
+
+			return _Resp()
+
+	class DummyTgTransport:
+		name = "telegram"
+		last_error = None
+
+		async def send_photo(self, sub, image_bytes, event, avatars, tr_arg, tail_seed, **kwargs):
+			return SimpleNamespace(transport="telegram", target=sub.target, message_id="10")
+
+		async def edit_photo(self, receipt, image_bytes, event, tr_arg):
+			pass
+
+	avatar_cache = AvatarCache()
+	discord_transport = DiscordTransport(session=FakeDiscordSession(), proxy="")
+	dispatcher = NotificationDispatcher(
+		db=db,
+		avatar_cache=avatar_cache,
+		transports={"telegram": DummyTgTransport(), "discord": discord_transport},
+	)
+
+	old_settings_db = settings_cmd._db
+	old_settings_disp = settings_cmd._dispatcher
+	old_filters_disp = filters_ui._dispatcher
+	settings_cmd.set_database(db)
+	settings_cmd.set_dispatcher(dispatcher)
+	filters_ui.set_dispatcher(dispatcher)
+
+	try:
+		answers: list[tuple[str, bool]] = []
+
+		class FakeMsg:
+			chat = SimpleNamespace(id=2085149796)
+			from_user = SimpleNamespace(id=2085149796)
+
+			async def answer(self, text: str, **kwargs):
+				answers.append((text, False))
+
+		class FakeCb:
+			def __init__(self, data: str):
+				self.data = data
+				self.message = FakeMsg()
+				self.from_user = SimpleNamespace(id=2085149796)
+
+			async def answer(self, text: str = "", show_alert: bool = False):
+				answers.append((text, show_alert))
+
+		# 1. Single-binding Discord subtest succeeds even with release-only + master filter
+		handled = await filters_ui.handle_filter_callback(FakeCb(f"cfg:subtest:{dc_sub.id}"), db, tr, prefix="cfg")
+		assert handled is True
+		assert len(discord_calls) == 1
+		assert f"#{dc_sub.id}" in answers[-1][0]
+		assert "выполнен" in answers[-1][0]
+
+		# 2. Discord HTTP 403 reports explicit error on single-binding subtest instead of 'filtered'
+		discord_mode["status"] = 403
+		await filters_ui.handle_filter_callback(FakeCb(f"cfg:subtest:{dc_sub.id}"), db, tr, prefix="cfg")
+		assert "403" in answers[-1][0]
+		assert "отфильтровала" not in answers[-1][0]
+
+		# 3. Repo-wide cfg:test surfaces network error when a matched Discord subscription fails
+		await db.update_subscription_events_by_id(dc_sub.id, "all")
+		await db.update_subscription_branches_by_id(dc_sub.id, "*")
+		discord_mode["raise_network"] = True
+		await settings_cmd.cb_settings_navigation(FakeCb(f"cfg:test:{repo.id}"))
+		assert "ClientConnectionError" in answers[-1][0]
+		assert "отфильтровали" not in answers[-1][0]
+	finally:
+		settings_cmd.set_database(old_settings_db)
+		settings_cmd.set_dispatcher(old_settings_disp)
+		filters_ui.set_dispatcher(old_filters_disp)
+		filters_ui.clear_ui_state()
 		await db.close()

@@ -99,25 +99,47 @@ async def handle_preview_image(request: web.Request) -> web.Response:
 	)
 
 
+def _png_dimensions(image_bytes: bytes) -> tuple[int, int] | None:
+	"""Extract `(width, height)` from a PNG IHDR chunk without decoding pixels."""
+	if len(image_bytes) >= 24 and image_bytes.startswith(b"\x89PNG\r\n\x1a\n") and image_bytes[12:16] == b"IHDR":
+		w = int.from_bytes(image_bytes[16:20], "big")
+		h = int.from_bytes(image_bytes[20:24], "big")
+		if w > 0 and h > 0:
+			return w, h
+	return None
+
+
 async def handle_preview_page(request: web.Request) -> web.Response:
 	store = request.app[_PREVIEW_KEY]
-	token = request.match_info.get("token", "")
+	token = request.match_info.get("token", "").strip()
 	entry = await store.get_async(token)
 	if entry is None:
 		return web.Response(status=404, text="Not found")
 
 	ua = request.headers.get("User-Agent", "").lower()
 	is_crawler = any(
-		k in ua for k in ("bot", "telegram", "twitter", "facebook", "discord", "slack", "whatsapp", "preview", "curl")
+		k in ua
+		for k in (
+			"bot", "telegram", "twitter", "facebook", "discord", "slack",
+			"whatsapp", "preview", "curl", "python", "httpx", "aiohttp",
+		)
 	)
-	if entry.target_url and ua and not is_crawler:
+	is_browser = any(k in ua for k in ("mozilla", "chrome", "safari", "firefox", "edg", "opr", "webkit"))
+	if entry.target_url and is_browser and not is_crawler:
 		raise web.HTTPFound(entry.target_url)
 
+	preview_url = store.build_preview_url(token)
 	image_url = store.build_image_url(token)
 	title = escape(entry.title or "Repositorio")
+	dims = _png_dimensions(entry.image_bytes)
+	dims_meta = (
+		f'<meta property="og:image:width" content="{dims[0]}">'
+		f'<meta property="og:image:height" content="{dims[1]}">'
+		if dims is not None
+		else ""
+	)
 	target_link = (
 		f'<p><a href="{escape(entry.target_url)}">{escape(entry.target_url)}</a></p>'
-		f'<script>window.location.replace({json.dumps(entry.target_url)});</script>'
 		if entry.target_url
 		else ""
 	)
@@ -125,10 +147,13 @@ async def handle_preview_page(request: web.Request) -> web.Response:
 		"<!doctype html><html><head>"
 		'<meta charset="utf-8">'
 		f"<title>{title}</title>"
+		'<meta property="og:site_name" content="Repositorio">'
 		'<meta property="og:type" content="website">'
+		f'<meta property="og:url" content="{escape(preview_url)}">'
 		f'<meta property="og:title" content="{title}">'
 		f'<meta property="og:image" content="{escape(image_url)}">'
 		'<meta property="og:image:type" content="image/png">'
+		f"{dims_meta}"
 		'<meta name="twitter:card" content="summary_large_image">'
 		f'<meta name="twitter:image" content="{escape(image_url)}">'
 		f"</head><body>{target_link}</body></html>"

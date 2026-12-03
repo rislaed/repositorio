@@ -6,6 +6,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from html import escape
 import json
+from typing import TYPE_CHECKING
 
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import BaseFilter
@@ -26,7 +27,24 @@ from ..filters import (
 )
 from ..i18n import Translator, get_translator
 from ..platforms import get_platform
-from ..transports import DELIVERY_MODES, SILENT_MODES, VALID_EVENTS, mask_subscription_target
+from ..transports import (
+	DELIVERY_MODES,
+	SILENT_MODES,
+	VALID_EVENTS,
+	build_dry_run_event,
+	mask_subscription_target,
+)
+
+if TYPE_CHECKING:
+	from ..transports import NotificationDispatcher
+
+_dispatcher: NotificationDispatcher | None = None
+
+
+def set_dispatcher(dispatcher: NotificationDispatcher) -> None:
+	"""Attach NotificationDispatcher for per-binding dry-run test delivery."""
+	global _dispatcher
+	_dispatcher = dispatcher
 
 _KIND_META: dict[str, tuple[str, str, str, str, str, str, str, str, str, str, str]] = {
 	"branch": (
@@ -95,6 +113,46 @@ class PendingRuleInput:
 
 _batch_sessions: dict[tuple[int, int, str], BatchSession] = {}
 _pending_inputs: dict[tuple[int, int], PendingRuleInput] = {}
+
+
+async def safe_answer_alert(callback: CallbackQuery, text: str) -> None:
+	"""Answer callback as an alert, falling back to a message if query expired."""
+	short_text = text if len(text) <= 195 else text[:192] + "..."
+	try:
+		await callback.answer(short_text, show_alert=True)
+	except TelegramBadRequest:
+		if callback.message is not None:
+			await callback.message.answer(escape(text))
+
+
+def format_test_delivery_summary(
+	tr: Translator,
+	*,
+	total: int,
+	sent: int,
+	filtered: int,
+	errors: list[str],
+	sub_id: int | None = None,
+) -> str:
+	"""Format dry-run test delivery outcome for single-binding or repository-wide checks."""
+	if sub_id is not None:
+		if errors:
+			return tr.t("bot.cfg_test_sub_failed", id=sub_id, error="; ".join(errors))
+		if sent > 0:
+			return tr.t("bot.cfg_test_sub_ok", id=sub_id)
+		return tr.t("bot.cfg_test_sub_filtered", id=sub_id)
+
+	if errors:
+		head = tr.t("bot.cfg_test_failed", failed=len(errors), error="; ".join(errors))
+		if sent > 0 or filtered > 0:
+			extra = tr.t("bot.cfg_test_sent_partial", sent=sent, filtered=filtered)
+			return f"{head}\n{extra}"
+		return head
+	if sent > 0:
+		if filtered > 0:
+			return tr.t("bot.cfg_test_sent_partial", sent=sent, filtered=filtered)
+		return tr.t("bot.cfg_test_sent", sent=sent)
+	return tr.t("bot.cfg_test_filtered", total=total)
 
 
 class HasPendingRuleInput(BaseFilter):
@@ -487,6 +545,13 @@ def build_binding_detail_view(
 				callback_data=f"{prefix}:sil:{sub.id}",
 			),
 		])
+
+	rows.append([
+		InlineKeyboardButton(
+			text=tr.t("bot.cfg_btn_test_delivery"),
+			callback_data=f"{prefix}:subtest:{sub.id}",
+		),
+	])
 
 	resolved_back = back_cb or (f"{prefix}:repo:{repo.id}" if prefix == "cfg" else f"{prefix}:home")
 	row_footer = []
@@ -971,6 +1036,29 @@ async def handle_filter_callback(
 		)
 		await msg.answer(tr.t("bot.filter_prompt_topic"), reply_markup=ForceReply(selective=True))
 		await callback.answer()
+		return True
+
+	if action == "subtest" and sub_id is not None:
+		if _dispatcher is None:
+			await safe_answer_alert(callback, tr.t("bot.cfg_test_no_dispatcher"))
+			return True
+		pair = await _load_scoped_sub(db, sub_id, expected_chat_id)
+		if pair is None:
+			await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+			return True
+		repo, sub = pair
+		target_repo = f"{repo.full_name[:-2]}/dry-run" if repo.full_name.endswith("/*") else repo.full_name
+		event = build_dry_run_event(target_repo, repo.platform, sub=sub)
+		delivered, filtered, errors = await _dispatcher.dispatch_detailed(event, subs_override=[sub])
+		summary = format_test_delivery_summary(
+			tr,
+			total=1,
+			sent=len(delivered),
+			filtered=filtered,
+			errors=errors,
+			sub_id=sub.id,
+		)
+		await safe_answer_alert(callback, summary)
 		return True
 
 	kind = _ACTION_TO_KIND.get(action)

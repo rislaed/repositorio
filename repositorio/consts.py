@@ -13,7 +13,7 @@ DISCORD_PROXY = getenv("REPOSITORIO_DISCORD_PROXY", "").strip()
 GITHUB_WEBHOOK_SECRET = getenv("REPOSITORIO_GITHUB_WEBHOOK_SECRET", "")
 GITLAB_WEBHOOK_SECRET = getenv("REPOSITORIO_GITLAB_WEBHOOK_SECRET", "")
 
-WEBHOOK_BASE_URL = "https://repositorio.inner-core.org"
+WEBHOOK_BASE_URL = getenv("REPOSITORIO_WEBHOOK_URL", "https://repositorio.inner-core.org").strip().rstrip("/") or "https://repositorio.inner-core.org"
 WEBHOOK_SERVER_HOST = "0.0.0.0"
 WEBHOOK_SERVER_PORT = 8420
 

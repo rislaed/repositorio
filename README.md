@@ -66,6 +66,21 @@ docker compose up -d --build
 
 Контейнер публикует webhook-порт `8420`, монтирует `./data:/app/data` и хранит базу SQLite по пути `REPOSITORIO_DB_PATH=/app/data/repositorio.db`.
 
+### Обратный прокси (Nginx)
+
+Для приёма вебхуков и корректного отображения режима «Превью ссылки» (`link_preview`, OpenGraph `/p/<token>`) reverse-proxy должен проксировать на `:8420` не только `/github/hook` и `/gitlab/hook`, но и `/p/` с `/health`:
+
+```nginx
+location ~ ^/(github/hook|gitlab/hook|p/|health$) {
+    proxy_pass http://127.0.0.1:8420;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+}
+```
+
+Если `/p/` не проксируется на сервис, Telegram-бот краулер (`TelegramBot`) получит страницу домена по умолчанию вместо OpenGraph-карточки события.
+
 ---
 
 ## Переменные окружения и внутренние настройки
@@ -75,6 +90,7 @@ docker compose up -d --build
 | Переменная | Назначение | По умолчанию |
 | --- | --- | --- |
 | `REPOSITORIO_TELEGRAM_TOKEN` | Токен Telegram-бота | — *(обязательно)* |
+| `REPOSITORIO_WEBHOOK_URL` | Публичный базовый URL для вебхуков и OpenGraph `/p/<token>` | `https://repositorio.inner-core.org` |
 | `REPOSITORIO_TELEGRAM_PROXY` | Точечный HTTP/SOCKS5 прокси только для Telegram Bot API (`http://...`, `socks5://...`) | `""` |
 | `REPOSITORIO_DISCORD_PROXY` | Точечный HTTP/SOCKS5 прокси только для Discord webhooks | `""` |
 | `REPOSITORIO_GITHUB_TOKEN` | GitHub PAT для обогащения коммитов, веток, пользователей и создания вебхуков | — |

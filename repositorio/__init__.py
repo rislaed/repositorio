@@ -20,6 +20,7 @@ from .transports import (
 from .commands import create_commands_router
 from .commands.repos import set_database as set_repos_db
 from .commands.branches import set_database as set_branches_db
+from .commands.filters_ui import set_dispatcher as set_filters_ui_dispatcher
 from .commands.settings import set_database as set_settings_db, set_dispatcher as set_settings_dispatcher
 from .commands.group import set_database as set_group_db
 from .utils.avatars import AvatarCache
@@ -66,6 +67,7 @@ async def start():
 		},
 	)
 	set_settings_dispatcher(dispatcher)
+	set_filters_ui_dispatcher(dispatcher)
 
 	# Webhook server
 	app = create_webhook_app(db, dispatcher, preview_store=preview_store)

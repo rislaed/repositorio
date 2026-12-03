@@ -45,6 +45,8 @@ from .database import Database, Subscription
 from .events import (
 	CIStatusEvent,
 	CommentEvent,
+	CommitInfo,
+	FileDiff,
 	PullRequestEvent,
 	PushEvent,
 	ReleaseEvent,
@@ -54,7 +56,7 @@ from .events import (
 	push_event_to_dict,
 )
 from .i18n import Translator, get_translator
-from .filters import evaluate_filter_rules, evaluate_path_filters
+from .filters import evaluate_filter_rules, evaluate_path_filters, parse_filter_rules
 from .platforms import get_platform
 from .renderer import render_event
 from .renderer.diff import count_patchable_files, parse_hunk_preview
@@ -1563,6 +1565,7 @@ class DiscordTransport:
 	def __init__(self, session: aiohttp.ClientSession | None = None, proxy: str | None = None):
 		self._external_session = session
 		self._owned_session: aiohttp.ClientSession | None = None
+		self._last_error: str | None = None
 		self._proxy = (DISCORD_PROXY if proxy is None else proxy).strip()
 		self._http_proxy: str | None = (
 			self._proxy
@@ -1570,16 +1573,24 @@ class DiscordTransport:
 			else None
 		)
 
+	@property
+	def last_error(self) -> str | None:
+		return self._last_error
+
 	async def _get_session(self) -> aiohttp.ClientSession:
 		if self._external_session is not None:
 			return self._external_session
 		if self._owned_session is None or self._owned_session.closed:
-			timeout = aiohttp.ClientTimeout(total=20)
+			timeout = aiohttp.ClientTimeout(total=10, connect=5)
 			connector = None
 			if self._proxy and self._http_proxy is None:
 				from aiohttp_socks import ProxyConnector
 				connector = ProxyConnector.from_url(self._proxy)
-			self._owned_session = aiohttp.ClientSession(timeout=timeout, connector=connector)
+			self._owned_session = aiohttp.ClientSession(
+				timeout=timeout,
+				connector=connector,
+				headers={"User-Agent": "RepositorioBot (https://repositorio.inner-core.org, 1.0)"},
+			)
 		return self._owned_session
 
 	async def _execute_multipart(
@@ -1601,27 +1612,33 @@ class DiscordTransport:
 			if self._http_proxy:
 				req_kwargs["proxy"] = self._http_proxy
 
-			async with session.request(method, url, **req_kwargs) as resp:
-				if resp.status == 429 and attempt < 2:
-					retry_after = 1.0
-					try:
-						body = await resp.json()
-						retry_after = float(body.get("retry_after") or resp.headers.get("Retry-After", "1"))
-					except Exception:
-						pass
-					await asyncio.sleep(max(0.1, min(retry_after, 10.0)))
+			try:
+				async with session.request(method, url, **req_kwargs) as resp:
+					if resp.status == 429 and attempt < 2:
+						retry_after = 1.0
+						try:
+							body = await resp.json()
+							retry_after = float(body.get("retry_after") or resp.headers.get("Retry-After", "1"))
+						except Exception:
+							pass
+						await asyncio.sleep(max(0.1, min(retry_after, 5.0)))
+						continue
+
+					if 200 <= resp.status < 300:
+						if resp.status == 204:
+							return resp.status, None, ""
+						try:
+							return resp.status, await resp.json(), ""
+						except Exception:
+							return resp.status, None, ""
+
+					text = await resp.text()
+					return resp.status, None, text[:300]
+			except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+				if attempt < 2:
+					await asyncio.sleep(0.3)
 					continue
-
-				if 200 <= resp.status < 300:
-					if resp.status == 204:
-						return resp.status, None, ""
-					try:
-						return resp.status, await resp.json(), ""
-					except Exception:
-						return resp.status, None, ""
-
-				text = await resp.text()
-				return resp.status, None, text[:300]
+				return 0, None, f"{type(exc).__name__}: {exc}"[:300]
 
 		return 429, None, "Rate limited"
 
@@ -1636,8 +1653,10 @@ class DiscordTransport:
 		*,
 		min_size_mode: str = "auto",
 	) -> SentNotification | None:
+		self._last_error = None
 		parsed = parse_discord_webhook_url(sub.target)
 		if parsed is None:
+			self._last_error = "Invalid Discord webhook URL"
 			log.warning("Invalid Discord webhook URL on subscription #%d", sub.id)
 			return None
 
@@ -1645,6 +1664,7 @@ class DiscordTransport:
 		url = _build_discord_request_url(base_url, query, extra_params={"wait": "true"})
 		status, data, err = await self._execute_multipart("POST", url, image_bytes)
 		if not (200 <= status < 300):
+			self._last_error = f"Discord HTTP {status}: {err}".strip(": ") if status else (err or "Discord network error")
 			log.error("Discord webhook (...%s) returned HTTP %d: %s", webhook_id[-4:], status, err)
 			return None
 
@@ -1691,6 +1711,132 @@ async def fetch_mergeable_status(platform: str, repository: str, pr_number: int)
 	return await adapter.fetch_mergeable(repository, pr_number)
 
 
+def _pick_dry_run_event_type(sub: Subscription | None) -> str:
+	if sub is None or not sub.events or sub.events == "all":
+		return "push"
+	try:
+		items = json.loads(sub.events)
+	except (json.JSONDecodeError, TypeError):
+		return "push"
+	if not isinstance(items, list) or not items:
+		return "push"
+	allowed = [str(ev) for ev in items if str(ev) in VALID_EVENTS]
+	if not allowed or "push" in allowed:
+		return "push"
+	return allowed[0]
+
+
+def _pick_dry_run_branch(sub: Subscription | None) -> str:
+	if sub is None or not sub.branch_filter:
+		return "main"
+	rules = parse_filter_rules(sub.branch_filter)
+	if not rules:
+		return "main"
+	for candidate in ("main", "master", "develop", "dev"):
+		if evaluate_filter_rules(sub.branch_filter, candidate):
+			return candidate
+	for rule in rules:
+		if rule.startswith("!") or rule.startswith("^") or (len(rule) >= 2 and rule.startswith("/") and rule.endswith("/")):
+			continue
+		sample = rule.replace("*", "test").replace("?", "1").strip("/") or "main"
+		if evaluate_filter_rules(sub.branch_filter, sample):
+			return sample
+	return "main"
+
+
+def build_dry_run_event(
+	repo_full_name: str,
+	platform: str,
+	*,
+	sub: Subscription | None = None,
+) -> RepositoryEvent:
+	"""Construct a synthetic event matching a binding's event/branch type for delivery testing."""
+	actor = UserInfo(username="dry-run", display_name="Dry-Run Test", avatar_url="")
+	ev_type = _pick_dry_run_event_type(sub)
+	branch = _pick_dry_run_branch(sub)
+	sha = "deadbeef1234567890abcdef1234567890abcdef"
+
+	if ev_type == "pull_request":
+		return PullRequestEvent(
+			repository=repo_full_name,
+			platform=platform,
+			action="opened",
+			number=1,
+			title="test: dry-run webhook delivery check",
+			source_branch="test/dry-run",
+			target_branch=branch,
+			author=actor,
+			additions=1,
+			deletions=0,
+			files_changed=1,
+			commits_count=1,
+		)
+	if ev_type == "comment":
+		return CommentEvent(
+			repository=repo_full_name,
+			platform=platform,
+			context_type="commit",
+			context_ref=sha[:8],
+			context_branch=branch,
+			body="Dry-run webhook delivery check",
+			author=actor,
+			context_title="test: dry-run webhook delivery check",
+		)
+	if ev_type == "release":
+		return ReleaseEvent(
+			repository=repo_full_name,
+			platform=platform,
+			tag="v0.0.0-dry-run",
+			name="Dry-Run Release Check",
+			body="Dry-run webhook delivery check",
+			author=actor,
+			commit_sha=sha,
+			branch=branch,
+		)
+	if ev_type == "ci_status":
+		return CIStatusEvent(
+			repository=repo_full_name,
+			platform=platform,
+			context_type="commit",
+			context_ref=sha,
+			branch=branch,
+			status="success",
+			pipeline_name="CI",
+			duration_seconds=12,
+			trigger_actor="dry-run",
+		)
+	return PushEvent(
+		repository=repo_full_name,
+		platform=platform,
+		branch=branch,
+		forced=False,
+		before_sha="0" * 40,
+		after_sha=sha,
+		commits=[
+			CommitInfo(
+				sha=sha,
+				message="test: dry-run webhook delivery check",
+				author=actor,
+				additions=1,
+				deletions=0,
+				files_modified=1,
+				files=[
+					FileDiff(
+						path="README.md",
+						status="modified",
+						additions=1,
+						deletions=0,
+						patch="@@ -1,1 +1,2 @@\n # Repository\n+Dry-run webhook delivery check",
+					)
+				],
+			)
+		],
+		sender=actor,
+		additions=1,
+		deletions=0,
+	)
+
+
 class NotificationDispatcher:
 	"""Render event cards once and dispatch uniformly across registered transports."""
 
@@ -1708,12 +1854,21 @@ class NotificationDispatcher:
 	def get_transport(self, name: str) -> NotificationTransport | None:
 		return self._transports.get(name)
 
-	async def dispatch(self, event: RepositoryEvent) -> list[SentNotification]:
-		"""Filter matching bindings, render card once, send via each binding's transport."""
-		subscriptions = await self._db.get_subscriptions_for_event(event.platform, event.repository)
+	async def dispatch_detailed(
+		self,
+		event: RepositoryEvent,
+		*,
+		subs_override: list[Subscription] | None = None,
+	) -> tuple[list[SentNotification], int, list[str]]:
+		"""Dispatch an event and return `(receipts, filtered_count, delivery_errors)`."""
+		subscriptions = (
+			list(subs_override)
+			if subs_override is not None
+			else await self._db.get_subscriptions_for_event(event.platform, event.repository)
+		)
 		if not subscriptions:
 			log.debug("No subscriptions for %s", event.repository)
-			return []
+			return [], 0, []
 
 		if isinstance(event, CommentEvent) and event.context_ref and (not event.context_title or not event.context_branch):
 			try:
@@ -1733,14 +1888,20 @@ class NotificationDispatcher:
 		event_branch = get_event_branch(event)
 		event_actor = get_event_actor(event)
 		event_paths = get_event_paths(event)
-		matched = [
-			sub for sub in subscriptions
-			if sub.transport in self._transports
-			and subscription_matches(sub, event_type, event_branch, event_actor, event_paths)
-		]
+		matched: list[Subscription] = []
+		filtered_count = 0
+		errors: list[str] = []
+		for sub in subscriptions:
+			if sub.transport not in self._transports:
+				errors.append(f"#{sub.id} ({sub.transport}): transport unavailable")
+				continue
+			if subscription_matches(sub, event_type, event_branch, event_actor, event_paths):
+				matched.append(sub)
+			else:
+				filtered_count += 1
 		if not matched:
 			log.debug("No matching subscriptions for %s %s", event_type, event.repository)
-			return []
+			return [], filtered_count, errors
 
 		avatar_info = collect_avatar_info(event)
 		avatars: dict[str, object] = {}
@@ -1758,9 +1919,10 @@ class NotificationDispatcher:
 				event, avatars, tail_rng=random.Random(tail_seed), lang=lang, show_diff=False,
 				min_size_mode=card_size,
 			)
-		except Exception:
+		except Exception as exc:
 			log.exception("Failed to render event card for %s", event.repository)
-			return []
+			errors.append(f"Render error: {exc}")
+			return [], filtered_count, errors
 
 		receipts: list[SentNotification] = []
 		for sub in matched:
@@ -1773,11 +1935,15 @@ class NotificationDispatcher:
 				)
 				if receipt is not None:
 					receipts.append(receipt)
-			except Exception:
+				else:
+					err_msg = getattr(transport, "last_error", None) or "send returned no receipt"
+					errors.append(f"#{sub.id} ({sub.transport}): {err_msg}")
+			except Exception as exc:
 				log.exception(
 					"Failed to deliver event card via %s to subscription #%d",
 					sub.transport, sub.id,
 				)
+				errors.append(f"#{sub.id} ({sub.transport}): {exc}")
 
 		if isinstance(event, PullRequestEvent) and event.action == "opened" and event.mergeable is None and receipts:
 			task = asyncio.create_task(
@@ -1786,6 +1952,11 @@ class NotificationDispatcher:
 			self._bg_tasks.add(task)
 			task.add_done_callback(self._bg_tasks.discard)
 
+		return receipts, filtered_count, errors
+
+	async def dispatch(self, event: RepositoryEvent) -> list[SentNotification]:
+		"""Filter matching bindings, render card once, send via each binding's transport."""
+		receipts, _, _ = await self.dispatch_detailed(event)
 		return receipts
 
 	async def poll_mergeability_and_update(

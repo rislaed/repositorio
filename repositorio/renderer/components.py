@@ -109,6 +109,8 @@ def resolve_card_height(
 		return max(content_h, width // 4)
 	if mode == "3:1":
 		return max(content_h, width // 3)
+	if mode == "2:1":
+		return max(content_h, width // 2)
 	if mode == "tail":
 		floor_h = min_card_height_for_tail(width) if draw_tail else MIN_CARD_HEIGHT
 		return max(content_h, floor_h)

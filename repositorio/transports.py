@@ -499,6 +499,35 @@ def prepare_opengraph_image(image_bytes: bytes) -> bytes:
 		return image_bytes
 
 
+def _render_opengraph_card(
+	event: RepositoryEvent,
+	avatars: dict[str, object],
+	lang: str,
+	tail_seed: int,
+	min_size_mode: str,
+	fallback_bytes: bytes,
+) -> bytes:
+	"""Render a >=2:1 card cleanly for OpenGraph (avoiding panoramic >2:1 cards being dropped)."""
+	try:
+		with Image.open(io.BytesIO(fallback_bytes)) as im:
+			w, h = im.size
+	except Exception:
+		w, h = 0, 0
+	if w > 0 and h > 0 and w <= h * 2:
+		return fallback_bytes
+	try:
+		return render_event(
+			event,
+			avatars,
+			tail_rng=random.Random(tail_seed),
+			lang=lang,
+			show_diff=False,
+			min_size_mode="2:1",
+		)
+	except Exception:
+		return fallback_bytes
+
+
 class PreviewStore:
 	"""Bounded TTL cache (+ optional SQLite backing) for Telegram link_preview PNGs."""
 
@@ -1477,6 +1506,11 @@ class TelegramTransport:
 
 		silent = resolve_disable_notification(sub.silent_mode, event, has_mentions=bool(mentions))
 		thread_id = sub.thread_id if sub.thread_id > 0 else None
+		og_bytes = (
+			_render_opengraph_card(event, avatars, tr.lang, tail_seed, min_size_mode, image_bytes)
+			if use_preview
+			else image_bytes
+		)
 
 		async def _send_with_reply(use_reply: bool):
 			extra: dict[str, object] = {}
@@ -1511,7 +1545,7 @@ class TelegramTransport:
 				if self._preview_store is None:
 					self._preview_store = PreviewStore(db=self._db)
 				token = await self._preview_store.put_async(
-					image_bytes,
+					og_bytes,
 					title=build_event_og_title(event, tr),
 					target_url=build_event_url(event),
 				)
@@ -1555,6 +1589,8 @@ class TelegramTransport:
 			and bool(event.commits[0].files)
 		)
 		if has_single_diff and self._diff_controller is not None:
+			preview_img = og_bytes if use_preview else image_bytes
+			preview_min_mode = "2:1" if use_preview else min_size_mode
 			self._diff_controller.register(
 				chat_id,
 				msg.message_id,
@@ -1562,9 +1598,9 @@ class TelegramTransport:
 				avatars,
 				tr.lang,
 				tail_seed,
-				image_bytes,
+				preview_img,
 				link_preview=use_preview,
-				min_size_mode=min_size_mode,
+				min_size_mode=preview_min_mode,
 			)
 			if chat_id in self._diff_controller._entries or (chat_id, msg.message_id) in self._diff_controller._entries:
 				self._diff_controller._entries[(chat_id, msg.message_id)].show_buttons = sub.show_buttons

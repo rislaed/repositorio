@@ -1933,6 +1933,8 @@ async def test_telegram_link_preview_mode_and_opengraph_routes(tmp_path):
 			assert '<meta property="og:site_name" content="Repositorio"' in og_html
 			assert '<meta property="og:title" content="feat: link preview (2222222)"' in og_html
 			assert '<meta property="og:description" content="feat: link preview (2222222)"' in og_html
+			assert f'<meta property="og:image:secure_url" content="https://repositorio.inner-core.org/p/{token}.png"' in og_html
+			assert '<meta name="twitter:title" content="feat: link preview (2222222)"' in og_html
 			assert "<title>feat: link preview (2222222)</title>" in og_html
 			assert 'name="twitter:card" content="summary_large_image"' in og_html
 			assert "<script" not in og_html
@@ -1954,7 +1956,8 @@ async def test_telegram_link_preview_mode_and_opengraph_routes(tmp_path):
 			import io
 			with Image.open(io.BytesIO(png_raw)) as og_img:
 				assert og_img.size[0] >= 1040
-				assert og_img.size[1] >= 260
+				assert og_img.size[1] >= 520
+				assert og_img.size[0] / og_img.size[1] <= 2.01
 				assert f'property="og:image:width" content="{og_img.size[0]}"' in og_html
 				assert f'property="og:image:height" content="{og_img.size[1]}"' in og_html
 

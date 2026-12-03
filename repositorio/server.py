@@ -103,7 +103,10 @@ async def handle_preview_image(request: web.Request) -> web.Response:
 	return web.Response(
 		body=entry.image_bytes,
 		content_type="image/png",
-		headers={"Cache-Control": "public, max-age=86400"},
+		headers={
+			"Cache-Control": "public, max-age=86400",
+			"ETag": f'"{token}"',
+		},
 	)
 
 
@@ -157,7 +160,7 @@ async def handle_preview_page(request: web.Request) -> web.Response:
 		else ""
 	)
 	html_doc = (
-		"<!doctype html><html><head>"
+		'<!doctype html><html lang="en" prefix="og: https://ogp.me/ns#"><head>'
 		'<meta charset="utf-8">'
 		f"<title>{title}</title>"
 		'<meta property="og:site_name" content="Repositorio">'
@@ -166,9 +169,12 @@ async def handle_preview_page(request: web.Request) -> web.Response:
 		f'<meta property="og:title" content="{title}">'
 		f'<meta property="og:description" content="{description}">'
 		f'<meta property="og:image" content="{escape(image_url)}">'
+		f'<meta property="og:image:secure_url" content="{escape(image_url)}">'
 		'<meta property="og:image:type" content="image/png">'
 		f"{dims_meta}"
 		'<meta name="twitter:card" content="summary_large_image">'
+		f'<meta name="twitter:title" content="{title}">'
+		f'<meta name="twitter:description" content="{description}">'
 		f'<meta name="twitter:image" content="{escape(image_url)}">'
 		f"</head><body>{target_link}</body></html>"
 	)

@@ -4,8 +4,9 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
+from html import escape
 
-from .consts import GITHUB_WEBHOOK_SECRET, GITLAB_WEBHOOK_SECRET
+from .consts import GITHUB_WEBHOOK_SECRET, GITLAB_URL, GITLAB_WEBHOOK_SECRET
 from .events import PushEvent, RepositoryEvent
 from .github import create_github_client
 from .github.enrich import (
@@ -146,3 +147,22 @@ PLATFORMS: dict[str, PlatformAdapter] = {
 def get_platform(name: str) -> PlatformAdapter | None:
 	"""Return the adapter for a source platform name (case-insensitive)."""
 	return PLATFORMS.get(name.lower())
+
+
+def repo_web_url(platform: str, full_name: str) -> str:
+	"""Return clickable web URL for a repository, wildcard (`owner/*`), or author/org."""
+	cleaned = (full_name or "").strip("/")
+	if not cleaned:
+		return ""
+	if cleaned.endswith("/*"):
+		cleaned = cleaned[:-2].strip("/")
+	base = GITLAB_URL.rstrip("/") if (platform or "").lower() == "gitlab" else "https://github.com"
+	return f"{base}/{cleaned}"
+
+
+def format_repo_link(platform: str, full_name: str, label: str | None = None, *, bold: bool = False) -> str:
+	"""Format an HTML hyperlink for a repository or owner namespace."""
+	display = escape(label or full_name)
+	inner = f"<b>{display}</b>" if bold else display
+	href = repo_web_url(platform, full_name)
+	return f'<a href="{escape(href)}">{inner}</a>' if href else (inner if bold else f"<code>{display}</code>")

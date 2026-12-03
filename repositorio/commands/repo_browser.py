@@ -14,7 +14,7 @@ from ..database import Database, Repository
 from ..github.enrich import is_github_organization
 from ..gitlab.enrich import is_gitlab_group
 from ..i18n import Translator
-from ..platforms import PLATFORMS, get_platform
+from ..platforms import PLATFORMS, format_repo_link, get_platform
 
 _OWNERS_PER_PAGE = 10
 _REPOS_PER_PAGE = 10
@@ -279,10 +279,20 @@ def _render_owner_repos_page(
 	start = page * _REPOS_PER_PAGE
 	slice_repos = owner_repos[start : start + _REPOS_PER_PAGE]
 
+	owner_plat = owner_repos[0].platform if owner_repos else "github"
+	owner_link = format_repo_link(owner_plat, owner_name, owner_name, bold=True)
 	lines = [
 		header_text,
-		tr.t("bot.browser_owner_repos", owner=escape(owner_name), count=len(owner_repos)),
+		tr.t("bot.browser_owner_repos", owner=owner_link, count=len(owner_repos)),
 	]
+	if not state.multi_mode and bound_repo_ids is not None:
+		bound_names = [
+			format_repo_link(r.platform, r.full_name, split_repo_owner(r.full_name)[1] or r.full_name)
+			for r in owner_repos
+			if r.id in bound_repo_ids
+		]
+		if bound_names:
+			lines.append(tr.t("bot.browser_bound_list", repos=", ".join(bound_names)))
 	if state.multi_mode:
 		lines.append(tr.t("bot.browser_multi_hint", count=len(state.selected_repo_ids)))
 
@@ -295,10 +305,7 @@ def _render_owner_repos_page(
 			icon = "✅ " if repo.id in state.selected_repo_ids else "⬜ "
 			cb = f"{cb_prefix}:tog:{repo.id}:{owner_idx}:{page}"
 		else:
-			if bound_repo_ids is not None:
-				icon = "🔗 " if repo.id in bound_repo_ids else ""
-			else:
-				icon = format_repo_status_icon(repo)
+			icon = format_repo_status_icon(repo)
 			cb = single_repo_cb_fn(repo)
 		btns.append(InlineKeyboardButton(text=f"{icon}{label_name}", callback_data=cb))
 	for i in range(0, len(btns), 2):
@@ -514,9 +521,10 @@ def build_remote_add_view(
 	start = page * _REPOS_PER_PAGE
 	slice_items = owner_items[start : start + _REPOS_PER_PAGE]
 
+	remote_owner_plat = owner_platforms[0] if owner_platforms else "github"
 	lines = [
 		tr.t("bot.add_remote_title"),
-		tr.t("bot.browser_owner_repos", owner=escape(owner_name), count=len(owner_items)),
+		tr.t("bot.browser_owner_repos", owner=format_repo_link(remote_owner_plat, owner_name, owner_name, bold=True), count=len(owner_items)),
 	]
 	if diag_lines:
 		lines.extend(["", *diag_lines])

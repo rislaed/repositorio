@@ -15,7 +15,7 @@ from aiogram.types import CallbackQuery, ForceReply, InlineKeyboardButton, Inlin
 
 from ..database import Database, Repository, Subscription
 from ..i18n import Translator, get_user_translator
-from ..platforms import get_platform
+from ..platforms import format_repo_link, get_platform
 from ..transports import VALID_EVENTS, build_dry_run_event, mask_subscription_target, parse_discord_webhook_url
 from ..utils.restrictions import OwnerOnly
 from .filters_ui import (
@@ -110,11 +110,7 @@ def build_settings_home_view(
 	group_count: int = 0,
 ) -> tuple[str, InlineKeyboardMarkup]:
 	tr = get_user_translator(current_lang)
-	text = tr.t(
-		"bot.settings_title",
-		repos=repo_count,
-		subs=sub_count,
-	)
+	text = tr.t("bot.settings_title")
 	buttons: list[list[InlineKeyboardButton]] = [
 		[
 			InlineKeyboardButton(
@@ -214,7 +210,7 @@ async def build_repo_detail_view(
 	lines = [
 		tr.t(
 			"bot.cfg_repo_header",
-			repo=escape(repo.full_name),
+			repo=format_repo_link(repo.platform, repo.full_name, bold=True),
 			platform=repo.platform,
 			webhook=escape(webhook_label),
 			last_hook=last_hook,

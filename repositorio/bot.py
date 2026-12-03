@@ -17,7 +17,7 @@ def create_bot() -> Bot:
 	return Bot(
 		token=TELEGRAM_BOT_TOKEN,
 		session=session,
-		default=DefaultBotProperties(parse_mode="HTML"),
+		default=DefaultBotProperties(parse_mode="HTML", link_preview_is_disabled=True),
 	)
 
 

@@ -3385,6 +3385,10 @@ async def test_compact_ui_layouts_and_repo_delete_flow(tmp_path):
 		tr_ru = Translator("ru")
 		tr_en = Translator("en")
 
+		# 0. Home view omits redundant Repositories/Bindings counts already shown on the button
+		home_text, _ = settings_cmd.build_settings_home_view("en", repo_count=1, sub_count=4, group_count=1)
+		assert "Repositories:" not in home_text and "Bindings:" not in home_text
+
 		# 1. Repos menu: no "✅ " prefix on repo, 2-col [Multi | Manual], footer [From account | Back]
 		_, repos_markup = await settings_cmd.build_repos_menu_view(db, tr_ru, chat_id=10, user_id=2085149796)
 		repos_rows = repos_markup.inline_keyboard
@@ -3411,6 +3415,7 @@ async def test_compact_ui_layouts_and_repo_delete_flow(tmp_path):
 			sub_text, sub_markup = filters_ui.build_binding_detail_view(repo, sub, tr, prefix="cfg")
 			sub_rows = sub_markup.inline_keyboard
 			assert "Min size:" not in sub_text and "Мин. размер:" not in sub_text
+			assert '<a href="https://github.com/rislaed/repositorio">rislaed/repositorio</a>' in sub_text
 			assert [b.callback_data for b in sub_rows[0]] == [f"cfg:evs:{sub_id}", f"cfg:brs:{sub_id}:0"]
 			assert [b.callback_data for b in sub_rows[1]] == [f"cfg:usrs:{sub_id}:0", f"cfg:pts:{sub_id}:0"]
 			assert [b.callback_data for b in sub_rows[2]] == [f"cfg:thr:{sub_id}", f"cfg:opts:{sub_id}"]
@@ -3431,15 +3436,17 @@ async def test_compact_ui_layouts_and_repo_delete_flow(tmp_path):
 			assert ":" in opt_rows[1][0].text and ":" in opt_rows[1][1].text
 			assert ":" in opt_rows[2][0].text and ":" in opt_rows[2][1].text
 
-		# 4. Groups, Group Detail (1-row [Multi | Unlink | Back] and 🔗 instead of ✅) & Usermap
+		# 4. Groups, Group Detail (1-row [Multi | Unlink | Back] and clean repo buttons without ✅/🔗) & Usermap
 		await db.upsert_linked_group(-100123456, "Main Chat", "supergroup")
 		_, grp_markup = await settings_cmd.build_groups_menu_view(db, tr_ru)
 		assert [b.callback_data for b in grp_markup.inline_keyboard[-1]] == ["cfg:grpnew", "cfg:home"]
-		_, grp_detail_markup = await settings_cmd.build_group_detail_view(db, -100123456, tr_en, dm_chat_id=10, user_id=2085149796)
+		gd_text, grp_detail_markup = await settings_cmd.build_group_detail_view(db, -100123456, tr_en, dm_chat_id=10, user_id=2085149796)
 		assert grp_detail_markup is not None
 		gd_rows = grp_detail_markup.inline_keyboard
-		assert any(b.text == "🔗 repositorio" for r in gd_rows for b in r)
-		assert not any(b.text.startswith("✅ ") for r in gd_rows for b in r)
+		assert '<a href="https://github.com/rislaed"><b>rislaed</b></a>' in gd_text
+		assert '<a href="https://github.com/rislaed/repositorio">repositorio</a>' in gd_text
+		assert any(b.text == "repositorio" for r in gd_rows for b in r)
+		assert not any(b.text.startswith(("✅ ", "🔗 ")) for r in gd_rows for b in r)
 		assert [b.callback_data for b in gd_rows[-1]] == ["cfg:grb:ms:0:0", "cfg:grp_unlink:-100123456", "cfg:groups"]
 		_, map_markup = await settings_cmd.build_usermap_view(db, tr_ru)
 		assert [b.callback_data for b in map_markup.inline_keyboard[-1]] == ["cfg:umap:in", "cfg:home"]

@@ -27,7 +27,7 @@ from ..filters import (
 	validate_filter_rule,
 )
 from ..i18n import Translator, available_locales, get_translator, get_user_translator
-from ..platforms import get_platform
+from ..platforms import format_repo_link, get_platform
 from ..transports import (
 	DELIVERY_MODES,
 	SILENT_MODES,
@@ -479,7 +479,7 @@ def build_binding_detail_view(
 	text = tr.t(
 		"bot.cfg_sub_detail",
 		id=sub.id,
-		repo=escape(repo.full_name),
+		repo=format_repo_link(repo.platform, repo.full_name),
 		target=escape(masked),
 		transport=sub.transport,
 		topic=escape(topic_label),
@@ -556,7 +556,7 @@ def build_binding_events_view(
 	"""Render the Events toggle submenu for a single binding."""
 	active = _parse_event_set(sub.events)
 	is_all = active is None
-	text = tr.t("bot.cfg_events_title", id=sub.id, repo=escape(repo.full_name))
+	text = tr.t("bot.cfg_events_title", id=sub.id, repo=format_repo_link(repo.platform, repo.full_name))
 	row1 = [
 		InlineKeyboardButton(text=("✅ " if is_all else "") + "all", callback_data=f"{prefix}:ev:{sub.id}:all"),
 	] + [
@@ -589,7 +589,7 @@ def build_binding_options_view(
 	prefix: str = "cfg",
 ) -> tuple[str, InlineKeyboardMarkup]:
 	"""Render secondary delivery/card/language settings strictly 2 per row without status spam."""
-	text = tr.t("bot.cfg_opts_title", id=sub.id, repo=escape(repo.full_name))
+	text = tr.t("bot.cfg_opts_title", id=sub.id, repo=format_repo_link(repo.platform, repo.full_name))
 	mode = sub.delivery_mode or ("link_preview" if sub.link_preview else "photo")
 	mode_label = tr.t(f"bot.cfg_mode_{mode}") if sub.transport == "telegram" else tr.t("bot.cfg_mode_photo")
 	size_mode = sub.card_size or DEFAULT_CARD_SIZE_MODE
@@ -645,7 +645,7 @@ def build_batch_detail_view(
 		ur_s = format_rules_summary(sub.user_filter, tr.t("bot.filter_all_default"))
 		pt_s = format_rules_summary(sub.path_filter, tr.t("bot.filter_all_default"))
 		lines.append(
-			f"• <b>#{sub.id}</b> <code>{escape(repo.full_name)}</code> ({escape(masked)})\n"
+			f"• <b>#{sub.id}</b> {format_repo_link(repo.platform, repo.full_name)} ({escape(masked)})\n"
 			f"  <code>{escape(ev_s)}</code> | 🌿 <code>{escape(br_s)}</code> | 👤 <code>{escape(ur_s)}</code> | 📁 <code>{escape(pt_s)}</code>"
 		)
 
@@ -808,7 +808,7 @@ def build_rule_picker_view(
 	text = tr.t(
 		title_key,
 		id=sub.id,
-		repo=escape(repo.full_name),
+		repo=format_repo_link(repo.platform, repo.full_name),
 		mode=mode_label,
 		rules=rules_display,
 	) + f"\n\n{tr.t(tip_key)}{no_choices_hint}"

@@ -452,12 +452,7 @@ def build_event_keyboard(
 			_add(tr.t("cards.actions.branch"), _branch_url(base, is_gl, event.context_branch))
 	elif isinstance(event, ReleaseEvent):
 		if primary_url:
-			label = (
-				tr.t("cards.actions.release", tag=event.tag)
-				if event.tag and len(event.tag) <= 12
-				else tr.t("cards.actions.release_short")
-			)
-			_add(label, primary_url)
+			_add(tr.t("cards.actions.release"), primary_url)
 		if base and _is_real_sha(event.commit_sha):
 			_add(tr.t("cards.actions.commit"), _commit_url(base, is_gl, event.commit_sha))
 		if base and event.branch:
@@ -615,35 +610,6 @@ def prepare_opengraph_image(
 		return image_bytes
 
 
-def _render_opengraph_card(
-	event: RepositoryEvent,
-	avatars: dict[str, object],
-	lang: str,
-	tail_seed: int,
-	min_size_mode: str,
-	fallback_bytes: bytes,
-) -> bytes:
-	"""Render a >=2:1 card cleanly for OpenGraph (avoiding panoramic >2:1 cards being dropped)."""
-	try:
-		with Image.open(io.BytesIO(fallback_bytes)) as im:
-			w, h = im.size
-	except Exception:
-		w, h = 0, 0
-	if w > 0 and h > 0 and w <= h * 2:
-		return fallback_bytes
-	try:
-		return render_event(
-			event,
-			avatars,
-			tail_rng=random.Random(tail_seed),
-			lang=lang,
-			show_diff=False,
-			min_size_mode="2:1",
-		)
-	except Exception:
-		return fallback_bytes
-
-
 class PreviewStore:
 	"""Bounded TTL cache (+ optional SQLite backing) for Telegram link_preview PNGs."""
 
@@ -710,6 +676,15 @@ class PreviewStore:
 			except Exception:
 				log.debug("Failed to persist preview entry %s", token, exc_info=True)
 		return token
+
+	async def bind_message(self, token: str, chat_id: int, message_id: int) -> None:
+		"""Record Telegram `(chat_id, message_id)` for forward-to-delete lookups."""
+		if self._db is None or not token or not message_id:
+			return
+		try:
+			await self._db.update_preview_message_ref(token, chat_id, message_id)
+		except Exception:
+			log.debug("Failed to bind message ref for preview %s", token, exc_info=True)
 
 	def get(self, token: str) -> PreviewEntry | None:
 		entry = self._entries.get(token)
@@ -884,11 +859,17 @@ def _plain_link(label: str, href: str) -> str:
 
 
 def _build_link_preview_summary(event: RepositoryEvent, tr: Translator | None = None) -> str:
-	"""Format branch & comparison links for the mandatory `link_preview` message text line."""
+	"""Format repo, branch, and comparison links for the mandatory `link_preview` message text line."""
 	base = _repo_base_url(event)
 	if not base:
 		return ""
 	is_gl = event.platform == "gitlab"
+	repo_part = _plain_link(event.repository, base) if event.repository else ""
+
+	def _with_repo(tail: str) -> str:
+		if repo_part and tail:
+			return f"{repo_part}, {tail}"
+		return repo_part or tail
 
 	if isinstance(event, PushEvent):
 		branch_part = _plain_link(event.branch, _branch_url(base, is_gl, event.branch)) if event.branch else ""
@@ -907,7 +888,9 @@ def _build_link_preview_summary(event: RepositoryEvent, tr: Translator | None = 
 				if pr_num not in seen_prs and len(seen_prs) < 3:
 					seen_prs.add(pr_num)
 					parts.append(_plain_link(f"#{pr_num}", _pr_url(base, is_gl, pr_num)))
-		return " · ".join(parts)
+		if not parts and compare_part:
+			return _with_repo(compare_part)
+		return _with_repo(" · ".join(parts))
 
 	if isinstance(event, PullRequestEvent):
 		src = _plain_link(event.source_branch, _branch_url(base, is_gl, event.source_branch)) if event.source_branch else ""
@@ -916,11 +899,11 @@ def _build_link_preview_summary(event: RepositoryEvent, tr: Translator | None = 
 		diff_part = ""
 		if event.number:
 			diff_url = f"{_pr_url(base, is_gl, event.number)}/{'diffs' if is_gl else 'files'}"
-			diff_lbl = tr.t("cards.actions.compare") if tr is not None else "🔀"
+			diff_lbl = tr.t("cards.actions.compare") if tr is not None else "🔍"
 			diff_part = _plain_link(diff_lbl, diff_url)
 		if branch_str and diff_part:
-			return f"{branch_str} ({diff_part})"
-		return branch_str or diff_part
+			return _with_repo(f"{branch_str} ({diff_part})")
+		return _with_repo(branch_str or diff_part)
 
 	if isinstance(event, CommentEvent):
 		parts = []
@@ -931,14 +914,14 @@ def _build_link_preview_summary(event: RepositoryEvent, tr: Translator | None = 
 				parts.append(_plain_link(f"#{event.context_ref}", _pr_url(base, is_gl, event.context_ref)))
 			elif _is_real_sha(event.context_ref):
 				parts.append(_plain_link(event.context_ref[:8], _commit_url(base, is_gl, event.context_ref)))
-		return " · ".join(parts)
+		return _with_repo(" · ".join(parts))
 
 	if isinstance(event, ReleaseEvent):
 		branch_part = _plain_link(event.branch, _branch_url(base, is_gl, event.branch)) if event.branch else ""
 		commit_part = _plain_link(event.commit_sha[:8], _commit_url(base, is_gl, event.commit_sha)) if _is_real_sha(event.commit_sha) else ""
 		if branch_part and commit_part:
-			return f"{branch_part} ({commit_part})"
-		return branch_part or commit_part
+			return _with_repo(f"{branch_part} ({commit_part})")
+		return _with_repo(branch_part or commit_part)
 
 	if isinstance(event, CIStatusEvent):
 		parts = []
@@ -949,9 +932,9 @@ def _build_link_preview_summary(event: RepositoryEvent, tr: Translator | None = 
 				parts.append(_plain_link(f"#{event.context_ref}", _pr_url(base, is_gl, event.context_ref)))
 			elif _is_real_sha(event.context_ref):
 				parts.append(_plain_link(event.context_ref[:8], _commit_url(base, is_gl, event.context_ref)))
-		return " · ".join(parts)
+		return _with_repo(" · ".join(parts))
 
-	return ""
+	return repo_part
 
 
 def build_link_preview_message(
@@ -1135,6 +1118,7 @@ async def _edit_telegram_card(
 			link_preview_options=lp_opts,
 			reply_markup=reply_markup,
 		)
+		await preview_store.bind_message(token, chat_id, message_id)
 		return
 
 	media = InputMediaPhoto(media=BufferedInputFile(image_bytes, filename="event.png"))
@@ -1164,29 +1148,55 @@ class _DiffEntry:
 	lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
-def _parse_commit_url_for_fallback(reply_markup: InlineKeyboardMarkup | None) -> tuple[str, str, str] | None:
-	"""Extract ``(platform, repository, commit_sha)`` from inline keyboard commit URLs."""
-	if reply_markup is None:
+def _parse_commit_url_str(url: str) -> tuple[str, str, str] | None:
+	if not url:
 		return None
 	gitlab_host = (urlsplit(GITLAB_URL).hostname or "gitlab.com").lower()
-	for row in reply_markup.inline_keyboard:
-		for btn in row:
-			url = btn.url or ""
-			if not url:
-				continue
-			parsed = urlsplit(url)
-			host = (parsed.hostname or "").lower()
-			path = parsed.path.strip("/")
-			if host == "github.com" and "/commit/" in parsed.path:
-				repo_part, sha_part = path.split("/commit/", 1)
-				sha = sha_part.split("/", 1)[0]
-				if "/" in repo_part and sha:
-					return "github", repo_part, sha
-			if (host == gitlab_host or host == "gitlab.com" or "/-/commit/" in parsed.path) and "/-/commit/" in parsed.path:
-				repo_part, sha_part = path.split("/-/commit/", 1)
-				sha = sha_part.split("/", 1)[0]
-				if "/" in repo_part and sha:
-					return "gitlab", repo_part, sha
+	parsed = urlsplit(url)
+	host = (parsed.hostname or "").lower()
+	path = parsed.path.strip("/")
+	if host == "github.com":
+		if "/commit/" in parsed.path:
+			repo_part, sha_part = path.split("/commit/", 1)
+			sha = sha_part.split("/", 1)[0]
+			if "/" in repo_part and sha:
+				return "github", repo_part, sha
+		if "/compare/" in parsed.path:
+			repo_part, cmp_part = path.split("/compare/", 1)
+			if "..." in cmp_part:
+				after_sha = cmp_part.split("...", 1)[1].split("/", 1)[0]
+				if "/" in repo_part and _is_real_sha(after_sha):
+					return "github", repo_part, after_sha
+	if host == gitlab_host or host == "gitlab.com" or "/-/commit/" in parsed.path or "/-/compare/" in parsed.path:
+		if "/-/commit/" in parsed.path:
+			repo_part, sha_part = path.split("/-/commit/", 1)
+			sha = sha_part.split("/", 1)[0]
+			if "/" in repo_part and sha:
+				return "gitlab", repo_part, sha
+		if "/-/compare/" in parsed.path:
+			repo_part, cmp_part = path.split("/-/compare/", 1)
+			if "..." in cmp_part:
+				after_sha = cmp_part.split("...", 1)[1].split("/", 1)[0]
+				if "/" in repo_part and _is_real_sha(after_sha):
+					return "gitlab", repo_part, after_sha
+	return None
+
+
+def _parse_commit_url_for_fallback(
+	reply_markup: InlineKeyboardMarkup | None,
+	entities: tuple | list = (),
+) -> tuple[str, str, str] | None:
+	"""Extract ``(platform, repository, commit_sha)`` from inline keyboard or text_link entities."""
+	if reply_markup is not None:
+		for row in reply_markup.inline_keyboard:
+			for btn in row:
+				res = _parse_commit_url_str(btn.url or "")
+				if res is not None:
+					return res
+	for ent in (entities or ()):
+		res = _parse_commit_url_str(str(getattr(ent, "url", "") or ""))
+		if res is not None:
+			return res
 	return None
 
 
@@ -1282,11 +1292,20 @@ class SingleDiffController:
 			)
 		return avatars
 
+	async def _safe_resolve_avatars(self, event: PushEvent) -> dict[str, object]:
+		try:
+			return await self._resolve_avatars(event)
+		except Exception:
+			log.debug("Failed to resolve avatars during diff hydration", exc_info=True)
+			return {}
+
 	async def _load_or_recover_entry(
 		self,
 		chat_id: int,
 		message_id: int,
 		reply_markup: InlineKeyboardMarkup | None,
+		*,
+		entities: tuple | list = (),
 	) -> _DiffEntry | None:
 		if self._db is not None:
 			row = await self._db.get_diff_card(chat_id, message_id)
@@ -1294,7 +1313,7 @@ class SingleDiffController:
 				event_json, lang, tail_seed, link_preview, min_size_mode = row
 				try:
 					event = push_event_from_dict(json.loads(event_json))
-					avatars = await self._resolve_avatars(event)
+					avatars = await self._safe_resolve_avatars(event)
 					collapsed_png = render_event(
 						event, avatars, tail_rng=random.Random(tail_seed), lang=lang, show_diff=False,
 						min_size_mode=min_size_mode,
@@ -1307,16 +1326,22 @@ class SingleDiffController:
 				except Exception:
 					log.warning("Failed to hydrate persisted diff card (%d, %d)", chat_id, message_id, exc_info=True)
 
-		parsed_target = _parse_commit_url_for_fallback(reply_markup)
+		parsed_target = _parse_commit_url_for_fallback(reply_markup, entities)
+		if parsed_target is None and self._db is not None:
+			ctx = await self._db.find_delivered_context_by_message(chat_id, message_id)
+			if ctx is not None and ctx[2] == "commit" and _is_real_sha(ctx[3]):
+				parsed_target = (ctx[0], ctx[1], ctx[3])
+
 		if parsed_target is not None:
 			platform, repo_name, sha = parsed_target
 			adapter = get_platform(platform)
 			if adapter is not None:
 				fetched = await adapter.fetch_commit(repo_name, sha)
 				if fetched is not None and fetched.commits:
-					avatars = await self._resolve_avatars(fetched)
+					avatars = await self._safe_resolve_avatars(fetched)
 					lang = DEFAULT_LANGUAGE
 					card_size = DEFAULT_CARD_SIZE_MODE
+					is_lp = False
 					if self._db is not None:
 						for r, sub in await self._db.get_subscriptions_for_chat(chat_id):
 							if r.platform == platform and (
@@ -1325,6 +1350,7 @@ class SingleDiffController:
 							):
 								lang = sub.lang or DEFAULT_LANGUAGE
 								card_size = sub.card_size or DEFAULT_CARD_SIZE_MODE
+								is_lp = (sub.delivery_mode == "link_preview")
 								break
 					tail_seed = hash((chat_id, message_id)) & 0x7FFFFFFF
 					collapsed_png = render_event(
@@ -1333,11 +1359,11 @@ class SingleDiffController:
 					)
 					self.register(
 						chat_id, message_id, fetched, avatars, lang, tail_seed, collapsed_png,
-						link_preview=False, min_size_mode=card_size,
+						link_preview=is_lp, min_size_mode=card_size,
 					)
 					await self.persist(
 						chat_id, message_id, fetched, lang, tail_seed,
-						link_preview=False, min_size_mode=card_size,
+						link_preview=is_lp, min_size_mode=card_size,
 					)
 					return self.get(chat_id, message_id)
 		return None
@@ -1349,9 +1375,12 @@ class SingleDiffController:
 		message_id: int,
 		*,
 		reply_markup: InlineKeyboardMarkup | None = None,
+		entities: tuple | list = (),
 	) -> bool | None:
 		"""Toggle between commit description and diff snippet; return new expanded state or None."""
-		return await self.handle_action(bot, chat_id, message_id, "toggle", reply_markup=reply_markup)
+		return await self.handle_action(
+			bot, chat_id, message_id, "toggle", reply_markup=reply_markup, entities=entities,
+		)
 
 	async def _refresh_commit_patches_if_missing(self, chat_id: int, message_id: int, entry: _DiffEntry) -> None:
 		if not (entry.event.commits and entry.event.commits[0].files):
@@ -1399,11 +1428,12 @@ class SingleDiffController:
 		action: str = "toggle",
 		*,
 		reply_markup: InlineKeyboardMarkup | None = None,
+		entities: tuple | list = (),
 	) -> bool | None:
 		"""Handle `toggle`, `prev`, `next`, or `pin` diff actions cleanly."""
 		entry = self.get(chat_id, message_id)
 		if entry is None:
-			entry = await self._load_or_recover_entry(chat_id, message_id, reply_markup)
+			entry = await self._load_or_recover_entry(chat_id, message_id, reply_markup, entities=entities)
 		if entry is None:
 			return None
 
@@ -1583,6 +1613,7 @@ def create_diff_router(
 			msg.message_id,
 			action,
 			reply_markup=getattr(msg, "reply_markup", None),
+			entities=getattr(msg, "entities", None) or (),
 		)
 		if new_state is None:
 			lang = resolve_telegram_language(query)
@@ -1744,13 +1775,11 @@ class TelegramTransport:
 
 		silent = resolve_disable_notification(sub.silent_mode, event, has_mentions=bool(mentions))
 		thread_id = sub.thread_id if sub.thread_id > 0 else None
-		og_bytes = (
-			_render_opengraph_card(event, avatars, tr.lang, tail_seed, min_size_mode, image_bytes)
-			if use_preview
-			else image_bytes
-		)
+		og_bytes = image_bytes
+		last_preview_token = ""
 
 		async def _send_with_reply(use_reply: bool):
+			nonlocal last_preview_token
 			extra: dict[str, object] = {}
 			if use_reply and reply_to_id is not None:
 				extra["reply_to_message_id"] = reply_to_id
@@ -1787,6 +1816,7 @@ class TelegramTransport:
 					title=build_event_og_title(event, tr),
 					target_url=build_event_url(event),
 				)
+				last_preview_token = token
 				text, lp_opts = build_link_preview_message(
 					self._preview_store.build_preview_url(token),
 					event=event,
@@ -1820,6 +1850,8 @@ class TelegramTransport:
 				raise
 			msg = await _send_with_reply(use_reply=False)
 
+		if use_preview and last_preview_token and self._preview_store is not None:
+			await self._preview_store.bind_message(last_preview_token, chat_id, msg.message_id)
 		await self._record_delivered_context(chat_id, msg.message_id, event)
 
 		has_single_diff = (
@@ -1830,7 +1862,7 @@ class TelegramTransport:
 		)
 		if has_single_diff and self._diff_controller is not None:
 			preview_img = og_bytes if use_preview else image_bytes
-			preview_min_mode = "2:1" if use_preview else min_size_mode
+			preview_min_mode = min_size_mode
 			self._diff_controller.register(
 				chat_id,
 				msg.message_id,

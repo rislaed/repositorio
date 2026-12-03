@@ -477,7 +477,7 @@ def test_event_browser_urls_inline_keyboard_and_diff_slicer():
 	assert len(kb_ru.inline_keyboard) == 1
 	assert [(b.text, b.url) for b in kb_ru.inline_keyboard[0]] == [
 		("PR #128", "https://github.com/rislaed/repositorio/pull/128"),
-		("🔀", "https://github.com/rislaed/repositorio/pull/128/files"),
+		("🔍", "https://github.com/rislaed/repositorio/pull/128/files"),
 		("🌿", "https://github.com/rislaed/repositorio/tree/feat/a"),
 	]
 
@@ -504,10 +504,10 @@ def test_event_browser_urls_inline_keyboard_and_diff_slicer():
 	assert len(kb_push.inline_keyboard) == 1
 	assert [(b.text, b.url, b.callback_data) for b in kb_push.inline_keyboard[0]] == [
 		("🔗", "https://gitlab.com/zheka2304/innercore-1.16/-/commit/ac3cc55a94c89b2f92de24f2a4dece770b9edcab", None),
-		("🔀", "https://gitlab.com/zheka2304/innercore-1.16/-/compare/1202654f4187df5c2b0506c37177522ad7fc93b5...ac3cc55a94c89b2f92de24f2a4dece770b9edcab", None),
+		("🔍", "https://gitlab.com/zheka2304/innercore-1.16/-/compare/1202654f4187df5c2b0506c37177522ad7fc93b5...ac3cc55a94c89b2f92de24f2a4dece770b9edcab", None),
 		("🌿", "https://gitlab.com/zheka2304/innercore-1.16/-/tree/feature/124-build", None),
 		("#42", "https://gitlab.com/zheka2304/innercore-1.16/-/merge_requests/42", None),
-		("💻", None, DIFF_TOGGLE_CALLBACK_DATA),
+		("📃", None, DIFF_TOGGLE_CALLBACK_DATA),
 	]
 	kb_push_exp = build_event_keyboard(gl_push, get_translator("ru"), diff_expanded=True)
 	assert kb_push_exp is not None
@@ -527,7 +527,7 @@ def test_event_browser_urls_inline_keyboard_and_diff_slicer():
 	kb_rel = build_event_keyboard(gl_rel, get_translator("en"))
 	assert kb_rel is not None
 	assert len(kb_rel.inline_keyboard) == 1
-	assert [b.text for b in kb_rel.inline_keyboard[0]] == ["🚀 v1.0.0", "🔗", "🌿"]
+	assert [b.text for b in kb_rel.inline_keyboard[0]] == ["🏷", "🔗", "🌿"]
 
 	patch = "\n".join([
 		"@@ -1,9 +1,11 @@",
@@ -615,7 +615,7 @@ async def test_single_diff_controller_toggle_timer_and_premature_collapse():
 	await asyncio.sleep(0.16)
 	assert len(edits) == 2
 	assert edits[1][2] == collapsed_png
-	assert edits[1][3].inline_keyboard[0][-1].text == "💻"
+	assert edits[1][3].inline_keyboard[0][-1].text == "📃"
 
 	# 2. Expand then collapse prematurely -> timer resets, no extra edit after delay
 	assert await ctrl.toggle(bot, 100, 200) is True
@@ -623,7 +623,7 @@ async def test_single_diff_controller_toggle_timer_and_premature_collapse():
 	assert await ctrl.toggle(bot, 100, 200) is False
 	assert len(edits) == 4
 	assert edits[3][2] == collapsed_png
-	assert edits[3][3].inline_keyboard[0][-1].text == "💻"
+	assert edits[3][3].inline_keyboard[0][-1].text == "📃"
 
 	await asyncio.sleep(0.14)
 	assert len(edits) == 4
@@ -1899,6 +1899,7 @@ async def test_telegram_link_preview_mode_and_opengraph_routes(tmp_path):
 		chat_id, text, lp_opts, markup = sent_msgs[0]
 		assert chat_id == -100555
 		assert text == (
+			'<a href="https://github.com/rislaed/repositorio">rislaed/repositorio</a>, '
 			'<a href="https://github.com/rislaed/repositorio/tree/main">main</a> '
 			'(<a href="https://github.com/rislaed/repositorio/compare/1111111...2222222">1111111...2222222</a>)'
 		)
@@ -1972,8 +1973,9 @@ async def test_telegram_link_preview_mode_and_opengraph_routes(tmp_path):
 			import io
 			with Image.open(io.BytesIO(png_raw)) as og_img:
 				assert og_img.size[0] >= 1040
-				assert og_img.size[1] >= 520
-				assert og_img.size[0] / og_img.size[1] <= 2.01
+				assert og_img.size[1] > 0
+				# Auto min_size_mode preserves compact height without forced 2:1 black padding
+				assert og_img.size[1] < 520
 				assert f'property="og:image:width" content="{og_img.size[0]}"' in og_html
 				assert f'property="og:image:height" content="{og_img.size[1]}"' in og_html
 
@@ -3362,4 +3364,253 @@ async def test_preview_store_size_limit_compression_and_routes(tmp_path):
 			assert img_r.content_type == "image/jpeg"
 		await disp.close()
 	finally:
+		await db.close()
+
+
+@pytest.mark.asyncio
+async def test_compact_ui_layouts_and_repo_delete_flow(tmp_path):
+	"""Compact row layouts, brighter symbols, no gear/check clutter, and repo delete with confirmation."""
+	from aiogram.enums import ChatType
+	from repositorio.commands import filters_ui, settings as settings_cmd
+	from repositorio.i18n import Translator
+
+	db = Database(tmp_path / "ui_compact.db")
+	await db.initialize()
+	old_db = settings_cmd._db
+	settings_cmd.set_database(db)
+	filters_ui.clear_ui_state()
+	try:
+		repo_id = await db.add_repository("github", "rislaed/repositorio", "42", "sec")
+		sub_id = await db.add_subscription(repo_id, -100123456, events="all", label="Main Chat")
+		tr_ru = Translator("ru")
+		tr_en = Translator("en")
+
+		# 1. Repos menu: no "✅ " prefix on repo, 2-col [Multi | Manual], footer [From account | Back]
+		_, repos_markup = await settings_cmd.build_repos_menu_view(db, tr_ru, chat_id=10, user_id=2085149796)
+		repos_rows = repos_markup.inline_keyboard
+		assert any(b.text == "repositorio" for r in repos_rows for b in r)
+		assert not any(b.text.startswith("✅ ") for r in repos_rows for b in r)
+		assert [b.callback_data for b in repos_rows[-2]] == ["cfg:rb:ms:0:0", "cfg:manual:open"]
+		assert [b.callback_data for b in repos_rows[-1]] == ["cfg:add:open", "cfg:home"]
+
+		# 2. Repo detail: no "⚙️ ", no Edit all, compact 3-row footer including Delete
+		repo = await db.get_repository_by_id(repo_id)
+		assert repo is not None
+		_, repo_markup = await settings_cmd.build_repo_detail_view(db, repo, tr_ru)
+		repo_rows = repo_markup.inline_keyboard
+		assert not any(b.text.startswith("⚙️ ") for r in repo_rows for b in r)
+		assert not any("repo_batch" in (b.callback_data or "") for r in repo_rows for b in r)
+		assert [b.callback_data for b in repo_rows[-3]] == [f"cfg:bind_here:{repo_id}", f"cfg:bm:repo:{repo_id}"]
+		assert [b.callback_data for b in repo_rows[-2]] == [f"cfg:grpnew:{repo_id}", f"cfg:hookinfo:{repo_id}"]
+		assert [b.callback_data for b in repo_rows[-1]] == [f"cfg:test:{repo_id}", f"cfg:repodelask:{repo_id}", "cfg:repos"]
+
+		# 3. Single binding: diff+btns+card_size on 1 row, notify+lang on 1 row, test+unbind+back on 1 row
+		_, sub = await db.get_subscription_by_id(sub_id)
+		for tr in (tr_ru, tr_en):
+			_, sub_markup = filters_ui.build_binding_detail_view(repo, sub, tr, prefix="cfg")
+			sub_rows = sub_markup.inline_keyboard
+			assert [b.callback_data for b in sub_rows[-3]] == [f"cfg:diff:{sub_id}", f"cfg:btns:{sub_id}", f"cfg:csz:{sub_id}"]
+			assert [b.callback_data for b in sub_rows[-2]] == [f"cfg:sil:{sub_id}", f"cfg:lng:{sub_id}"]
+			assert [b.callback_data for b in sub_rows[-1]] == [f"cfg:subtest:{sub_id}", f"cfg:delask:{sub_id}", f"cfg:repo:{repo_id}"]
+
+		# 4. Groups & Usermap footers combine primary creation button + Back
+		_, grp_markup = await settings_cmd.build_groups_menu_view(db, tr_ru)
+		assert [b.callback_data for b in grp_markup.inline_keyboard[-1]] == ["cfg:grpnew", "cfg:home"]
+		_, map_markup = await settings_cmd.build_usermap_view(db, tr_ru)
+		assert [b.callback_data for b in map_markup.inline_keyboard[-1]] == ["cfg:umap:in", "cfg:home"]
+
+		# 5. Multi-binding selection places All + Back on footer (and Clear when selected)
+		_, bm_markup = await settings_cmd.build_bindings_multiselect_view(db, tr_ru, chat_id=10, user_id=2085149796)
+		bm_rows = bm_markup.inline_keyboard
+		assert any(b.text.startswith("⬜ ") for r in bm_rows for b in r)
+		assert [b.callback_data for b in bm_rows[-1]] == ["cfg:bm:all:0", "cfg:home"]
+
+		# 6. Delete repo confirmation & confirm callback removes repo from DB
+		edits = []
+		answers = []
+
+		class FakeMsg:
+			chat = SimpleNamespace(id=10, type=ChatType.PRIVATE)
+			from_user = SimpleNamespace(id=2085149796, language_code="ru")
+			bot = None
+
+			async def edit_text(self, text: str, reply_markup=None):
+				edits.append((text, reply_markup))
+
+		class FakeCb:
+			def __init__(self, data: str):
+				self.data = data
+				self.message = FakeMsg()
+				self.from_user = SimpleNamespace(id=2085149796, language_code="ru")
+				self.bot = None
+
+			async def answer(self, text: str = "", show_alert: bool = False):
+				answers.append((text, show_alert))
+
+		await settings_cmd.cb_settings_navigation(FakeCb(f"cfg:repodelask:{repo_id}"))
+		assert [b.callback_data for b in edits[-1][1].inline_keyboard[0]] == [f"cfg:repodel:{repo_id}", f"cfg:repo:{repo_id}"]
+
+		await settings_cmd.cb_settings_navigation(FakeCb(f"cfg:repodel:{repo_id}"))
+		assert await db.get_repository_by_id(repo_id) is None
+	finally:
+		settings_cmd.set_database(old_db)
+		filters_ui.clear_ui_state()
+		await db.close()
+
+
+@pytest.mark.asyncio
+async def test_dm_forward_and_group_del_message_removal(tmp_path):
+	"""Forwarding channel posts, /p/{token} links, t.me/c links in DM or /del reply in group deletes the source message."""
+	from aiogram.enums import ChatType
+	from repositorio.commands import group as group_cmd, settings as settings_cmd
+
+	db = Database(tmp_path / "fwd_del.db")
+	await db.initialize()
+	old_db = settings_cmd._db
+	settings_cmd.set_database(db)
+	deleted_calls: list[tuple[int, int]] = []
+	dm_replies: list[str] = []
+	grp_replies: list[str] = []
+
+	class FakeBot:
+		async def delete_message(self, chat_id: int, message_id: int):
+			deleted_calls.append((chat_id, message_id))
+
+	try:
+		await db.save_preview_entry("abc123tok", b"png", "Test", "", "https://github.com/a/b/commit/1")
+		await db.update_preview_message_ref("abc123tok", -100555, 777)
+
+		# 1. Forwarded channel post
+		class FakeChanMsg:
+			chat = SimpleNamespace(id=10, type=ChatType.PRIVATE)
+			from_user = SimpleNamespace(id=2085149796, language_code="en")
+			forward_origin = SimpleNamespace(type="channel", chat=SimpleNamespace(id=-100999), message_id=42)
+			link_preview_options = None
+			entities = ()
+			caption_entities = ()
+			text = ""
+			caption = ""
+			bot = FakeBot()
+
+			async def answer(self, text: str, **kwargs):
+				dm_replies.append(text)
+
+		await settings_cmd.msg_dm_delete_forwarded(FakeChanMsg())
+		assert (-100999, 42) in deleted_calls
+
+		# 2. Forwarded group link_preview message carrying /p/{token} URL (origin omits message_id)
+		class FakeGroupFwdMsg:
+			chat = SimpleNamespace(id=10, type=ChatType.PRIVATE)
+			from_user = SimpleNamespace(id=2085149796, language_code="en")
+			forward_origin = SimpleNamespace(type="chat", sender_chat=SimpleNamespace(id=-100555))
+			link_preview_options = SimpleNamespace(url="https://repositorio.inner-core.org/p/abc123tok")
+			entities = ()
+			caption_entities = ()
+			text = "a/b, main (111...222)"
+			caption = ""
+			bot = FakeBot()
+
+			async def answer(self, text: str, **kwargs):
+				dm_replies.append(text)
+
+		await settings_cmd.msg_dm_delete_forwarded(FakeGroupFwdMsg())
+		assert (-100555, 777) in deleted_calls
+
+		# 3. Direct t.me/c/<chat>/<msg> link in DM
+		class FakeLinkMsg:
+			chat = SimpleNamespace(id=10, type=ChatType.PRIVATE)
+			from_user = SimpleNamespace(id=2085149796, language_code="en")
+			forward_origin = None
+			link_preview_options = None
+			entities = ()
+			caption_entities = ()
+			text = "https://t.me/c/888999/321"
+			caption = ""
+			bot = FakeBot()
+
+			async def answer(self, text: str, **kwargs):
+				dm_replies.append(text)
+
+		await settings_cmd.msg_dm_delete_forwarded(FakeLinkMsg())
+		assert (-100888999, 321) in deleted_calls
+
+		# 4. /del reply in group removes target message
+		class FakeGroupDelMsg:
+			chat = SimpleNamespace(id=-100555, type=ChatType.SUPERGROUP)
+			from_user = SimpleNamespace(id=2085149796, language_code="en")
+			reply_to_message = SimpleNamespace(message_id=654)
+			message_id = 655
+			bot = FakeBot()
+
+			async def answer(self, text: str, **kwargs):
+				grp_replies.append(text)
+
+		await group_cmd.cmd_group_delete_reply(FakeGroupDelMsg())
+		assert (-100555, 654) in deleted_calls
+		assert (-100555, 655) in deleted_calls
+	finally:
+		settings_cmd.set_database(old_db)
+		await db.close()
+
+
+@pytest.mark.asyncio
+async def test_single_diff_recovery_via_sent_messages_and_entities(tmp_path):
+	"""Missing diff_cards entry in link_preview mode recovers cleanly from sent_messages and entities."""
+	from repositorio.events import CommitInfo, FileDiff, PushEvent, UserInfo
+	from repositorio.transports import PreviewStore, SingleDiffController
+	import repositorio.transports as transports_mod
+
+	db = Database(tmp_path / "recover_diff.db")
+	await db.initialize()
+	repo_id = await db.add_repository("gitlab", "zheka2304/innercore-1.16", "manual", "sec")
+	await db.add_subscription(repo_id, -100777, events="all", link_preview=True)
+	await db.record_sent_message(
+		-100777, "gitlab", "zheka2304/innercore-1.16", "commit", "deadbeef12345678", 901,
+		context_branch="main",
+	)
+
+	recovered_event = PushEvent(
+		repository="zheka2304/innercore-1.16",
+		platform="gitlab",
+		branch="main",
+		forced=False,
+		before_sha="1111111122222222",
+		after_sha="deadbeef12345678",
+		sender=UserInfo("zheka", "Zheka", ""),
+		commits=[
+			CommitInfo(
+				sha="deadbeef12345678",
+				message="fix: recovery test",
+				author=UserInfo("zheka", "Zheka", ""),
+				files=[FileDiff(path="a.cpp", additions=1, deletions=0, patch="@@ -1 +1 @@\n+int x = 1;")],
+			)
+		],
+	)
+
+	class FakeAdapter:
+		async def fetch_commit(self, repo_name: str, commit_sha: str):
+			if repo_name == "zheka2304/innercore-1.16" and commit_sha == "deadbeef12345678":
+				return recovered_event
+			return None
+
+	old_get_platform = transports_mod.get_platform
+	transports_mod.get_platform = lambda _plat: FakeAdapter()
+	try:
+		store = PreviewStore(db=db, base_url="https://repositorio.inner-core.org")
+		ctrl = SingleDiffController(auto_collapse_seconds=1.0, preview_store=store, db=db)
+
+		# 1. Recovery via sent_messages when reply_markup has no URL (link_preview mode)
+		entry = await ctrl._load_or_recover_entry(-100777, 901, reply_markup=None)
+		assert entry is not None
+		assert entry.event.commits[0].sha == "deadbeef12345678"
+		assert entry.link_preview is True
+
+		# 2. Recovery via text_link entity (compare URL) when sent_messages is missing too
+		entity = SimpleNamespace(url="https://gitlab.com/zheka2304/innercore-1.16/-/compare/1111111122222222...deadbeef12345678")
+		entry2 = await ctrl._load_or_recover_entry(-100777, 902, reply_markup=None, entities=[entity])
+		assert entry2 is not None
+		assert entry2.event.commits[0].sha == "deadbeef12345678"
+		await ctrl.close()
+	finally:
+		transports_mod.get_platform = old_get_platform
 		await db.close()

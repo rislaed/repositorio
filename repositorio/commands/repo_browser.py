@@ -79,7 +79,7 @@ def format_repo_status_icon(repo: Repository) -> str:
 	if repo.webhook_id == "manual":
 		return "🔧 "
 	if repo.webhook_id:
-		return "✅ "
+		return ""
 	return "⚠️ "
 
 
@@ -126,14 +126,22 @@ def build_connected_repos_view(
 	header_text: str,
 	bound_repo_ids: set[int] | None = None,
 	add_btn: tuple[str, str] | None = None,
+	extra_mode_btn: tuple[str, str] | None = None,
+	footer_extra_btn: tuple[str, str] | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
 	"""Build paginated Author->Repo browser (skipping author level if <=1 author)."""
 	if not repos:
 		rows: list[list[InlineKeyboardButton]] = []
-		if add_btn:
-			rows.append([InlineKeyboardButton(text=add_btn[0], callback_data=add_btn[1])])
+		if extra_mode_btn:
+			rows.append([InlineKeyboardButton(text=extra_mode_btn[0], callback_data=extra_mode_btn[1])])
+		footer: list[InlineKeyboardButton] = []
+		action_add = footer_extra_btn or add_btn
+		if action_add:
+			footer.append(InlineKeyboardButton(text=action_add[0], callback_data=action_add[1]))
 		if back_cb:
-			rows.append([InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data=back_cb)])
+			footer.append(InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data=back_cb))
+		if footer:
+			rows.append(footer)
 		return f"{header_text}\n\n{tr.t('bot.repos_empty')}", InlineKeyboardMarkup(inline_keyboard=rows)
 
 	valid_ids = {r.id for r in repos}
@@ -158,6 +166,8 @@ def build_connected_repos_view(
 			header_text=header_text,
 			bound_repo_ids=bound_repo_ids,
 			add_btn=add_btn,
+			extra_mode_btn=extra_mode_btn,
+			footer_extra_btn=footer_extra_btn,
 		)
 
 	owner_name, owner_repos = grouped[state.owner_idx]
@@ -174,6 +184,8 @@ def build_connected_repos_view(
 		header_text=header_text,
 		bound_repo_ids=bound_repo_ids,
 		add_btn=add_btn,
+		extra_mode_btn=extra_mode_btn,
+		footer_extra_btn=footer_extra_btn,
 	)
 
 
@@ -187,6 +199,8 @@ def _render_owners_page(
 	header_text: str,
 	bound_repo_ids: set[int] | None,
 	add_btn: tuple[str, str] | None,
+	extra_mode_btn: tuple[str, str] | None = None,
+	footer_extra_btn: tuple[str, str] | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
 	total_pages = max(1, (len(grouped) + _OWNERS_PER_PAGE - 1) // _OWNERS_PER_PAGE)
 	page = max(0, min(state.page, total_pages - 1))
@@ -205,7 +219,7 @@ def _render_owners_page(
 		if state.multi_mode:
 			sel_in = sum(1 for r in owner_repos if r.id in state.selected_repo_ids)
 			badge = f"{sel_in}/{len(owner_repos)}" if sel_in else f"{len(owner_repos)}"
-			icon = "☑️ " if sel_in == len(owner_repos) else ("◐ " if sel_in > 0 else "📁 ")
+			icon = "✅ " if sel_in == len(owner_repos) else ("◐ " if sel_in > 0 else "📁 ")
 		else:
 			if bound_repo_ids is not None:
 				b_in = sum(1 for r in owner_repos if r.id in bound_repo_ids)
@@ -225,7 +239,18 @@ def _render_owners_page(
 	if total_pages > 1:
 		rows.append(_nav_row(f"{cb_prefix}:op", page, total_pages))
 
-	rows.extend(_action_rows(state=state, owner_idx=-1, tr=tr, cb_prefix=cb_prefix, back_cb=back_cb, add_btn=add_btn))
+	rows.extend(
+		_action_rows(
+			state=state,
+			owner_idx=-1,
+			tr=tr,
+			cb_prefix=cb_prefix,
+			back_cb=back_cb,
+			add_btn=add_btn,
+			extra_mode_btn=extra_mode_btn,
+			footer_extra_btn=footer_extra_btn,
+		)
+	)
 	return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -243,6 +268,8 @@ def _render_owner_repos_page(
 	header_text: str,
 	bound_repo_ids: set[int] | None,
 	add_btn: tuple[str, str] | None,
+	extra_mode_btn: tuple[str, str] | None = None,
+	footer_extra_btn: tuple[str, str] | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
 	total_pages = max(1, (len(owner_repos) + _REPOS_PER_PAGE - 1) // _REPOS_PER_PAGE)
 	page = max(0, min(state.page, total_pages - 1))
@@ -263,11 +290,11 @@ def _render_owner_repos_page(
 		_, short_name = split_repo_owner(repo.full_name)
 		label_name = "* (org)" if short_name == "*" else short_name
 		if state.multi_mode:
-			icon = "☑️ " if repo.id in state.selected_repo_ids else "⬜ "
+			icon = "✅ " if repo.id in state.selected_repo_ids else "⬜ "
 			cb = f"{cb_prefix}:tog:{repo.id}:{owner_idx}:{page}"
 		else:
 			if bound_repo_ids is not None:
-				icon = "⚙️ " if repo.id in bound_repo_ids else "➕ "
+				icon = "✅ " if repo.id in bound_repo_ids else "⬜ "
 			else:
 				icon = format_repo_status_icon(repo)
 			cb = single_repo_cb_fn(repo)
@@ -286,6 +313,8 @@ def _render_owner_repos_page(
 			cb_prefix=cb_prefix,
 			back_cb=f"{cb_prefix}:root" if multi_owner else back_cb,
 			add_btn=add_btn if not multi_owner else None,
+			extra_mode_btn=extra_mode_btn if not multi_owner else None,
+			footer_extra_btn=footer_extra_btn if not multi_owner else None,
 			show_all_toggle=True,
 		)
 	)
@@ -310,40 +339,38 @@ def _action_rows(
 	cb_prefix: str,
 	back_cb: str | None,
 	add_btn: tuple[str, str] | None = None,
+	extra_mode_btn: tuple[str, str] | None = None,
+	footer_extra_btn: tuple[str, str] | None = None,
 	show_all_toggle: bool = False,
 ) -> list[list[InlineKeyboardButton]]:
 	rows: list[list[InlineKeyboardButton]] = []
 	if state.multi_mode:
-		multi_controls: list[InlineKeyboardButton] = []
+		if state.selected_repo_ids:
+			rows.append([
+				InlineKeyboardButton(
+					text=tr.t("bot.browser_btn_configure", count=len(state.selected_repo_ids)),
+					callback_data=f"{cb_prefix}:go",
+				),
+				InlineKeyboardButton(
+					text=tr.t("bot.browser_btn_clear_sel"),
+					callback_data=f"{cb_prefix}:clr:{owner_idx}:{state.page}",
+				),
+			])
+
+		nav_row: list[InlineKeyboardButton] = []
 		if show_all_toggle:
-			multi_controls.append(
+			nav_row.append(
 				InlineKeyboardButton(
 					text=tr.t("bot.browser_btn_all_here"),
 					callback_data=f"{cb_prefix}:all:{owner_idx}:{state.page}",
 				)
 			)
-		if state.selected_repo_ids:
-			multi_controls.append(
-				InlineKeyboardButton(
-					text=tr.t("bot.browser_btn_configure", count=len(state.selected_repo_ids)),
-					callback_data=f"{cb_prefix}:go",
-				)
-			)
-			multi_controls.append(
-				InlineKeyboardButton(
-					text=tr.t("bot.browser_btn_clear_sel"),
-					callback_data=f"{cb_prefix}:clr:{owner_idx}:{state.page}",
-				)
-			)
-		if multi_controls:
-			rows.append(multi_controls)
-
-		nav_row = [
+		nav_row.append(
 			InlineKeyboardButton(
 				text=tr.t("bot.browser_btn_multi_off"),
 				callback_data=f"{cb_prefix}:ms:{owner_idx}:{state.page}",
 			)
-		]
+		)
 		if back_cb:
 			nav_row.append(InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data=back_cb))
 		rows.append(nav_row)
@@ -355,11 +382,19 @@ def _action_rows(
 			callback_data=f"{cb_prefix}:ms:{owner_idx}:{state.page}",
 		)
 	]
-	if add_btn:
+	if extra_mode_btn:
+		mode_row.append(InlineKeyboardButton(text=extra_mode_btn[0], callback_data=extra_mode_btn[1]))
+	elif add_btn:
 		mode_row.append(InlineKeyboardButton(text=add_btn[0], callback_data=add_btn[1]))
 	rows.append(mode_row)
+
+	footer_row: list[InlineKeyboardButton] = []
+	if footer_extra_btn:
+		footer_row.append(InlineKeyboardButton(text=footer_extra_btn[0], callback_data=footer_extra_btn[1]))
 	if back_cb:
-		rows.append([InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data=back_cb)])
+		footer_row.append(InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data=back_cb))
+	if footer_row:
+		rows.append(footer_row)
 	return rows
 
 
@@ -486,7 +521,7 @@ def build_remote_add_view(
 		_, short_name = split_repo_owner(fn)
 		is_added = (plat.lower(), fn.lower()) in existing_set
 		if state.multi_mode:
-			icon = "✅ " if is_added else ("☑️ " if item_idx in state.selected_remote_indices else "⬜ ")
+			icon = "✅ " if is_added else ("💠 " if item_idx in state.selected_remote_indices else "⬜ ")
 			cb = f"cfg:add:tog:{item_idx}:{state.owner_idx}:{page}"
 		else:
 			icon = "✅ " if is_added else ("🦊 " if plat == "gitlab" else "🐙 ")

@@ -124,6 +124,19 @@ CARD_SIZE_KEYS: dict[str, str] = {
 	"tail": "bot.cfg_card_size_tail",
 }
 
+CARD_SIZE_SHORT_KEYS: dict[str, str] = {
+	"auto": "bot.cfg_card_size_short_auto",
+	"4:1": "bot.cfg_card_size_short_4_1",
+	"3:1": "bot.cfg_card_size_short_3_1",
+	"tail": "bot.cfg_card_size_short_tail",
+}
+
+SILENT_SHORT_KEYS: dict[str, str] = {
+	"smart": "bot.cfg_silent_short_smart",
+	"always": "bot.cfg_silent_short_always",
+	"never": "bot.cfg_silent_short_never",
+}
+
 
 async def safe_answer_callback(
 	callback: CallbackQuery,
@@ -546,6 +559,11 @@ def build_binding_detail_view(
 		),
 	]
 
+	size_short = tr.t(CARD_SIZE_SHORT_KEYS.get(size_mode, "bot.cfg_card_size_short_auto"))
+	silent_short = tr.t(SILENT_SHORT_KEYS.get(sub.silent_mode or "smart", "bot.cfg_silent_short_smart"))
+	diff_mark = "✅" if sub.show_diff else "❌"
+	btn_mark = "✅" if sub.show_buttons else "❌"
+
 	rows = [row1, row2, row_filters]
 	if sub.transport == "telegram":
 		rows.append([
@@ -560,41 +578,47 @@ def build_binding_detail_view(
 		])
 		rows.append([
 			InlineKeyboardButton(
-				text=tr.t("bot.cfg_btn_diff_toggle", state=diff_state),
+				text=tr.t("bot.cfg_btn_diff_short", mark=diff_mark),
 				callback_data=f"{prefix}:diff:{sub.id}",
 			),
 			InlineKeyboardButton(
-				text=tr.t("bot.cfg_btn_buttons_toggle", state=btn_state),
+				text=tr.t("bot.cfg_btn_buttons_short", mark=btn_mark),
 				callback_data=f"{prefix}:btns:{sub.id}",
+			),
+			InlineKeyboardButton(
+				text=tr.t("bot.cfg_btn_card_size_short", mode=size_short),
+				callback_data=f"{prefix}:csz:{sub.id}",
 			),
 		])
 		rows.append([
 			InlineKeyboardButton(
-				text=tr.t("bot.cfg_btn_silent", mode=silent_label),
+				text=tr.t("bot.cfg_btn_silent_short", mode=silent_short),
 				callback_data=f"{prefix}:sil:{sub.id}",
+			),
+			InlineKeyboardButton(
+				text=tr.t("bot.cfg_btn_lang_short", lang=lang_label),
+				callback_data=f"{prefix}:lng:{sub.id}",
+			),
+		])
+	else:
+		rows.append([
+			InlineKeyboardButton(
+				text=tr.t("bot.cfg_btn_card_size_short", mode=size_short),
+				callback_data=f"{prefix}:csz:{sub.id}",
+			),
+			InlineKeyboardButton(
+				text=tr.t("bot.cfg_btn_lang_short", lang=lang_label),
+				callback_data=f"{prefix}:lng:{sub.id}",
 			),
 		])
 
-	rows.append([
-		InlineKeyboardButton(
-			text=tr.t("bot.cfg_btn_lang", lang=lang_label),
-			callback_data=f"{prefix}:lng:{sub.id}",
-		),
-		InlineKeyboardButton(
-			text=tr.t("bot.cfg_btn_card_size", mode=size_label),
-			callback_data=f"{prefix}:csz:{sub.id}",
-		),
-	])
-
-	rows.append([
+	resolved_back = back_cb or (f"{prefix}:repo:{repo.id}" if prefix == "cfg" else f"{prefix}:home")
+	row_footer = [
 		InlineKeyboardButton(
 			text=tr.t("bot.cfg_btn_test_delivery"),
 			callback_data=f"{prefix}:subtest:{sub.id}",
 		),
-	])
-
-	resolved_back = back_cb or (f"{prefix}:repo:{repo.id}" if prefix == "cfg" else f"{prefix}:home")
-	row_footer = []
+	]
 	if allow_delete:
 		row_footer.append(
 			InlineKeyboardButton(text=tr.t("bot.cfg_btn_unbind"), callback_data=f"{prefix}:delask:{sub.id}")
@@ -670,6 +694,10 @@ def build_batch_detail_view(
 	]
 
 	rows = [row1, row2, row_filters]
+	langs = {(s.lang or DEFAULT_LANGUAGE).lower() for s in subs}
+	lang_lbl = get_translator(next(iter(langs))).label if len(langs) == 1 else "…"
+	sizes = {(s.card_size or DEFAULT_CARD_SIZE_MODE).lower() for s in subs}
+	size_lbl = tr.t(CARD_SIZE_SHORT_KEYS.get(next(iter(sizes)), "bot.cfg_card_size_short_auto")) if len(sizes) == 1 else "…"
 	tg_subs = [sub for sub in subs if sub.transport == "telegram"]
 	if tg_subs:
 		modes = {s.delivery_mode or ("link_preview" if s.link_preview else "photo") for s in tg_subs}
@@ -679,26 +707,24 @@ def build_batch_detail_view(
 		diff_badge = "✅ " if diff_cnt == len(tg_subs) else ("◐ " if diff_cnt > 0 else "❌ ")
 		btn_badge = "✅ " if btn_cnt == len(tg_subs) else ("◐ " if btn_cnt > 0 else "❌ ")
 		sil_modes = {s.silent_mode or "smart" for s in tg_subs}
-		sil_lbl = tr.t(f"bot.cfg_silent_{next(iter(sil_modes))}") if len(sil_modes) == 1 else "…"
+		sil_lbl = tr.t(SILENT_SHORT_KEYS.get(next(iter(sil_modes)), "bot.cfg_silent_short_smart")) if len(sil_modes) == 1 else "…"
 		rows.append([
 			InlineKeyboardButton(text=tr.t("bot.batch_btn_format", mode=mode_lbl), callback_data=f"{prefix}:m:fmt"),
 		])
 		rows.append([
 			InlineKeyboardButton(text=f"{diff_badge}{tr.t('bot.batch_btn_diff_toggle')}", callback_data=f"{prefix}:m:diff"),
 			InlineKeyboardButton(text=f"{btn_badge}{tr.t('bot.batch_btn_buttons_toggle')}", callback_data=f"{prefix}:m:btns"),
+			InlineKeyboardButton(text=tr.t("bot.cfg_btn_card_size_short", mode=size_lbl), callback_data=f"{prefix}:m:csz"),
 		])
 		rows.append([
-			InlineKeyboardButton(text=tr.t("bot.batch_btn_silent", mode=sil_lbl), callback_data=f"{prefix}:m:sil"),
+			InlineKeyboardButton(text=tr.t("bot.cfg_btn_silent_short", mode=sil_lbl), callback_data=f"{prefix}:m:sil"),
+			InlineKeyboardButton(text=tr.t("bot.cfg_btn_lang_short", lang=lang_lbl), callback_data=f"{prefix}:m:lng"),
 		])
-
-	langs = {(s.lang or DEFAULT_LANGUAGE).lower() for s in subs}
-	lang_lbl = get_translator(next(iter(langs))).label if len(langs) == 1 else "…"
-	sizes = {(s.card_size or DEFAULT_CARD_SIZE_MODE).lower() for s in subs}
-	size_lbl = tr.t(CARD_SIZE_KEYS.get(next(iter(sizes)), "bot.cfg_card_size_auto")) if len(sizes) == 1 else "…"
-	rows.append([
-		InlineKeyboardButton(text=tr.t("bot.batch_btn_lang", lang=lang_lbl), callback_data=f"{prefix}:m:lng"),
-		InlineKeyboardButton(text=tr.t("bot.cfg_btn_card_size", mode=size_lbl), callback_data=f"{prefix}:m:csz"),
-	])
+	else:
+		rows.append([
+			InlineKeyboardButton(text=tr.t("bot.cfg_btn_card_size_short", mode=size_lbl), callback_data=f"{prefix}:m:csz"),
+			InlineKeyboardButton(text=tr.t("bot.cfg_btn_lang_short", lang=lang_lbl), callback_data=f"{prefix}:m:lng"),
+		])
 	if prefix == "cfg":
 		flt_label = tr.t(
 			"bot.batch_filter_cycle",

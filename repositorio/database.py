@@ -160,6 +160,8 @@ class Database:
 				title TEXT NOT NULL DEFAULT '',
 				description TEXT NOT NULL DEFAULT '',
 				target_url TEXT NOT NULL DEFAULT '',
+				chat_id INTEGER,
+				message_id INTEGER,
 				created_at REAL NOT NULL
 			);
 			CREATE TABLE IF NOT EXISTS settings (
@@ -313,6 +315,13 @@ class Database:
 		if dc_cols and "min_size_mode" not in dc_cols:
 			await self._db.execute("ALTER TABLE diff_cards ADD COLUMN min_size_mode TEXT NOT NULL DEFAULT 'auto'")
 
+		pc_cols_cur = await self._db.execute("PRAGMA table_info(preview_cache)")
+		pc_cols = {row["name"] for row in await pc_cols_cur.fetchall()}
+		if pc_cols:
+			for col_name, col_def in (("chat_id", "INTEGER"), ("message_id", "INTEGER")):
+				if col_name not in pc_cols:
+					await self._db.execute(f"ALTER TABLE preview_cache ADD COLUMN {col_name} {col_def}")
+
 		sm_cols_cur = await self._db.execute("PRAGMA table_info(sent_messages)")
 		sm_cols = {row["name"] for row in await sm_cols_cur.fetchall()}
 		if sm_cols:
@@ -375,6 +384,16 @@ class Database:
 		if row is None:
 			return None
 		repo = self._row_to_repo(row)
+		await db.execute("DELETE FROM repositories WHERE id = ?", (repo.id,))
+		await db.commit()
+		return repo
+
+	async def remove_repository_by_id(self, repo_id: int) -> Repository | None:
+		"""Delete a repository by primary key ID. Returns the deleted record or None."""
+		db = self._ensure_connected()
+		repo = await self.get_repository_by_id(repo_id)
+		if repo is None:
+			return None
 		await db.execute("DELETE FROM repositories WHERE id = ?", (repo.id,))
 		await db.commit()
 		return repo
@@ -1299,6 +1318,31 @@ class Database:
 				return int(row["message_id"])
 		return None
 
+	async def find_delivered_context_by_message(
+		self,
+		chat_id: int,
+		message_id: int,
+	) -> tuple[str, str, str, str] | None:
+		"""Return ``(platform, repository, context_type, context_ref)`` for a sent bot message."""
+		db = self._ensure_connected()
+		cursor = await db.execute(
+			"""
+			SELECT platform, repository, context_type, context_ref FROM sent_messages
+			WHERE chat_id = ? AND message_id = ?
+			ORDER BY created_at DESC LIMIT 1
+			""",
+			(int(chat_id), int(message_id)),
+		)
+		row = await cursor.fetchone()
+		if row is None:
+			return None
+		return (
+			str(row["platform"]),
+			str(row["repository"]),
+			str(row["context_type"]),
+			str(row["context_ref"]),
+		)
+
 	# --- Persistent OpenGraph Preview Cache ---
 
 	async def save_preview_entry(
@@ -1315,8 +1359,14 @@ class Database:
 		db = self._ensure_connected()
 		await db.execute(
 			"""
-			INSERT OR REPLACE INTO preview_cache (token, image_png, title, description, target_url, created_at)
+			INSERT INTO preview_cache (token, image_png, title, description, target_url, created_at)
 			VALUES (?, ?, ?, ?, ?, ?)
+			ON CONFLICT(token) DO UPDATE SET
+				image_png = excluded.image_png,
+				title = excluded.title,
+				description = excluded.description,
+				target_url = excluded.target_url,
+				created_at = excluded.created_at
 			""",
 			(token, image_bytes, title, description, target_url, time.time()),
 		)
@@ -1329,6 +1379,27 @@ class Database:
 			(max_rows,),
 		)
 		await db.commit()
+
+	async def update_preview_message_ref(self, token: str, chat_id: int, message_id: int) -> None:
+		"""Bind delivered Telegram `(chat_id, message_id)` to a preview token for forward deletion."""
+		db = self._ensure_connected()
+		await db.execute(
+			"UPDATE preview_cache SET chat_id = ?, message_id = ? WHERE token = ?",
+			(int(chat_id), int(message_id), token),
+		)
+		await db.commit()
+
+	async def get_preview_message_ref(self, token: str) -> tuple[int, int] | None:
+		"""Resolve `(chat_id, message_id)` associated with a preview token if recorded."""
+		db = self._ensure_connected()
+		cursor = await db.execute(
+			"SELECT chat_id, message_id FROM preview_cache WHERE token = ?",
+			(token,),
+		)
+		row = await cursor.fetchone()
+		if row is None or row["chat_id"] is None or row["message_id"] is None:
+			return None
+		return int(row["chat_id"]), int(row["message_id"])
 
 	async def get_preview_entry(self, token: str) -> tuple[bytes, str, str, str, float] | None:
 		"""Load a persisted preview entry by token."""

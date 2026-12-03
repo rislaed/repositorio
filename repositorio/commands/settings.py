@@ -5,11 +5,13 @@ from datetime import datetime, timezone
 from html import escape
 import json
 import logging
+import re
 from typing import TYPE_CHECKING
 
 from aiogram import F, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import BaseFilter, Command
-from aiogram.types import CallbackQuery, ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import CallbackQuery, ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, Message, MessageOriginChannel
 
 from ..database import Database, Repository, Subscription
 from ..i18n import Translator, get_user_translator
@@ -39,6 +41,7 @@ from .repo_browser import (
 	handle_connected_browser_action,
 	install_repo_manual,
 	install_repo_with_webhook,
+	is_managed_webhook_id,
 	normalize_target_name,
 	refresh_remote_repos,
 	split_repo_owner,
@@ -150,14 +153,15 @@ async def build_usermap_view(db: Database, tr: Translator) -> tuple[str, InlineK
 			for git, tg in mappings
 		)
 	text = tr.t("bot.usermap_title", list=list_text)
-	rows: list[list[InlineKeyboardButton]] = [
-		[InlineKeyboardButton(text=tr.t("bot.filter_btn_add_rule"), callback_data="cfg:umap:in")]
-	]
+	rows: list[list[InlineKeyboardButton]] = []
 	for idx, (git, tg) in enumerate(mappings[:20]):
 		rows.append([
 			InlineKeyboardButton(text=f"🗑 {git} → {tg}", callback_data=f"cfg:umap:del:{idx}")
 		])
-	rows.append([InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data="cfg:home")])
+	rows.append([
+		InlineKeyboardButton(text=tr.t("bot.filter_btn_add_rule"), callback_data="cfg:umap:in"),
+		InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data="cfg:home"),
+	])
 	return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -177,7 +181,7 @@ async def build_repos_menu_view(
 		state.multi_mode = False
 		state.selected_repo_ids.clear()
 
-	text, markup = build_connected_repos_view(
+	return build_connected_repos_view(
 		repos,
 		state,
 		tr,
@@ -185,13 +189,9 @@ async def build_repos_menu_view(
 		back_cb="cfg:home",
 		single_repo_cb_fn=lambda r: f"cfg:repo:{r.id}",
 		header_text=tr.t("bot.cfg_repos_title"),
-		add_btn=(tr.t("bot.cfg_btn_add_remote"), "cfg:add:open"),
+		extra_mode_btn=(tr.t("bot.cfg_btn_add_manual"), "cfg:manual:open"),
+		footer_extra_btn=(tr.t("bot.cfg_btn_add_remote"), "cfg:add:open"),
 	)
-	manual_btn = InlineKeyboardButton(text=tr.t("bot.cfg_btn_add_manual"), callback_data="cfg:manual:open")
-	rows = list(markup.inline_keyboard)
-	insert_at = max(0, len(rows) - 1)
-	rows.insert(insert_at, [manual_btn])
-	return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 async def build_repo_detail_view(
@@ -225,6 +225,7 @@ async def build_repo_detail_view(
 	if not subs:
 		lines.append(tr.t("bot.branches_no_subs"))
 	else:
+		sub_btns: list[InlineKeyboardButton] = []
 		for sub in subs:
 			masked = mask_subscription_target(sub, chat_titles)
 			ev_summary = format_events_summary(sub.events)
@@ -232,34 +233,35 @@ async def build_repo_detail_view(
 				f"• <b>#{sub.id}</b> {escape(masked)} — "
 				f"<code>{escape(ev_summary)}</code> | <code>{escape(sub.branch_filter)}</code>"
 			)
-			buttons.append([
+			sub_btns.append(
 				InlineKeyboardButton(
-					text=f"⚙️ #{sub.id} · {masked}",
+					text=f"#{sub.id} · {masked}",
 					callback_data=f"cfg:sub:{sub.id}",
 				)
-			])
-		if len(subs) > 1:
-			buttons.append([
-				InlineKeyboardButton(
-					text=tr.t("bot.batch_btn_repo_all", count=len(subs)),
-					callback_data=f"cfg:repo_batch:{repo.id}",
-				),
-				InlineKeyboardButton(
-					text=tr.t("bot.cfg_btn_bindings_multi"),
-					callback_data=f"cfg:bm:repo:{repo.id}",
-				),
-			])
+			)
+		for i in range(0, len(sub_btns), 2):
+			buttons.append(sub_btns[i : i + 2])
 
 	lines.append("")
 	lines.append(tr.t("bot.cfg_discord_hint", repo=escape(repo.full_name)))
+	buttons.append([
+		InlineKeyboardButton(
+			text=tr.t("bot.cfg_btn_bind_here"),
+			callback_data=f"cfg:bind_here:{repo.id}",
+		),
+		InlineKeyboardButton(
+			text=tr.t("bot.cfg_btn_bindings_multi"),
+			callback_data=f"cfg:bm:repo:{repo.id}",
+		),
+	])
 	buttons.append([
 		InlineKeyboardButton(
 			text=tr.t("bot.cfg_btn_link_group_repo"),
 			callback_data=f"cfg:grpnew:{repo.id}",
 		),
 		InlineKeyboardButton(
-			text=tr.t("bot.cfg_btn_bind_here"),
-			callback_data=f"cfg:bind_here:{repo.id}",
+			text=tr.t("bot.cfg_btn_hook_info"),
+			callback_data=f"cfg:hookinfo:{repo.id}",
 		),
 	])
 	buttons.append([
@@ -268,11 +270,9 @@ async def build_repo_detail_view(
 			callback_data=f"cfg:test:{repo.id}",
 		),
 		InlineKeyboardButton(
-			text=tr.t("bot.cfg_btn_hook_info"),
-			callback_data=f"cfg:hookinfo:{repo.id}",
+			text=tr.t("bot.cfg_btn_delete_repo"),
+			callback_data=f"cfg:repodelask:{repo.id}",
 		),
-	])
-	buttons.append([
 		InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data="cfg:repos"),
 	])
 	return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons)
@@ -301,10 +301,8 @@ async def build_groups_menu_view(db: Database, tr: Translator) -> tuple[str, Inl
 			])
 
 	buttons.append([
-		InlineKeyboardButton(text=tr.t("bot.cfg_btn_new_group_code"), callback_data="cfg:grpnew")
-	])
-	buttons.append([
-		InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data="cfg:home")
+		InlineKeyboardButton(text=tr.t("bot.cfg_btn_new_group_code"), callback_data="cfg:grpnew"),
+		InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data="cfg:home"),
 	])
 	return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons)
 
@@ -394,7 +392,7 @@ async def build_bindings_multiselect_view(
 	rows: list[list[InlineKeyboardButton]] = []
 	for repo, sub in page_pairs:
 		checked = sub.id in state.selected_repo_ids
-		icon = "☑️ " if checked else "⬜ "
+		icon = "✅ " if checked else "⬜ "
 		masked = mask_subscription_target(sub, chat_titles)
 		rows.append([
 			InlineKeyboardButton(
@@ -412,18 +410,20 @@ async def build_bindings_multiselect_view(
 			nav.append(InlineKeyboardButton(text="»", callback_data=f"cfg:bm:pg:{page + 1}"))
 		rows.append(nav)
 
-	ctrl = [
-		InlineKeyboardButton(text=tr.t("bot.browser_btn_all_here"), callback_data=f"cfg:bm:all:{page}"),
-	]
 	if state.selected_repo_ids:
-		ctrl.append(
+		rows.append([
 			InlineKeyboardButton(
 				text=tr.t("bot.browser_btn_configure", count=len(state.selected_repo_ids)),
 				callback_data="cfg:bm:go",
 			)
-		)
-	rows.append(ctrl)
-	rows.append([InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data=back_cb)])
+		])
+	footer: list[InlineKeyboardButton] = [
+		InlineKeyboardButton(text=tr.t("bot.browser_btn_all_here"), callback_data=f"cfg:bm:all:{page}"),
+	]
+	if state.selected_repo_ids:
+		footer.append(InlineKeyboardButton(text=tr.t("bot.browser_btn_clear_sel"), callback_data=f"cfg:bm:clr:{page}"))
+	footer.append(InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data=back_cb))
+	rows.append(footer)
 	return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -928,6 +928,46 @@ async def cb_settings_navigation(callback: CallbackQuery):
 		await callback.answer()
 		return
 
+	if action == "repodelask" and len(parts) >= 3:
+		repo_id = _safe_int(parts[2])
+		repo = await _db.get_repository_by_id(repo_id) if repo_id is not None else None
+		if repo is None:
+			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
+			return
+		subs = await _db.get_subscriptions_by_repo_id(repo.id)
+		text = tr.t(
+			"bot.cfg_repo_del_confirm",
+			repo=escape(repo.full_name),
+			platform=repo.platform,
+			subs=len(subs),
+		)
+		markup = InlineKeyboardMarkup(inline_keyboard=[[
+			InlineKeyboardButton(text=tr.t("bot.cfg_btn_del_yes"), callback_data=f"cfg:repodel:{repo.id}"),
+			InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data=f"cfg:repo:{repo.id}"),
+		]])
+		if msg:
+			await safe_edit_message(msg, text, markup)
+		await callback.answer()
+		return
+
+	if action == "repodel" and len(parts) >= 3:
+		repo_id = _safe_int(parts[2])
+		repo = await _db.remove_repository_by_id(repo_id) if repo_id is not None else None
+		if repo is None:
+			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
+			return
+		adapter = get_platform(repo.platform)
+		if is_managed_webhook_id(repo.webhook_id) and adapter is not None:
+			try:
+				await adapter.delete_webhook(repo.full_name, repo.webhook_id)
+			except Exception:
+				log.warning("Failed to delete remote %s webhook for %s", repo.platform, repo.full_name, exc_info=True)
+		text, markup = await build_repos_menu_view(_db, tr, chat_id=chat_id, user_id=user_id, reset_browser=True)
+		if msg:
+			await safe_edit_message(msg, text, markup)
+		await safe_answer_callback(callback, tr.t("bot.cfg_repo_deleted", repo=repo.full_name))
+		return
+
 	if action == "repo" and len(parts) >= 3:
 		repo_id = _safe_int(parts[2])
 		repo = await _db.get_repository_by_id(repo_id) if repo_id is not None else None
@@ -1251,6 +1291,10 @@ async def _handle_bindings_multi_callback(
 		else:
 			state.selected_repo_ids |= ids_here
 		state.page = page or 0
+	elif sub_act == "clr":
+		state.selected_repo_ids.clear()
+		if len(parts) >= 4:
+			state.page = _safe_int(parts[3]) or 0
 	elif sub_act == "go":
 		sub_ids = sorted(state.selected_repo_ids)
 		if not sub_ids:
@@ -1522,6 +1566,67 @@ async def _handle_manual_add_callback(
 		return
 
 	await callback.answer()
+
+
+_PREVIEW_TOKEN_RE = re.compile(r"/p/([A-Za-z0-9_-]{6,})")
+_TG_MSG_LINK_RE = re.compile(r"https?://t\.me/c/(\d+)/(\d+)")
+
+
+async def _resolve_forwarded_delete_target(message: Message, db: Database | None) -> tuple[int, int] | None:
+	origin = getattr(message, "forward_origin", None)
+	if origin is not None and (
+		isinstance(origin, MessageOriginChannel)
+		or (getattr(origin, "type", None) == "channel" and getattr(origin, "chat", None) and getattr(origin, "message_id", None))
+	):
+		return int(origin.chat.id), int(origin.message_id)
+
+	candidate_urls: list[str] = []
+	lp_opts = getattr(message, "link_preview_options", None)
+	if lp_opts is not None and getattr(lp_opts, "url", None):
+		candidate_urls.append(str(lp_opts.url))
+	for ent in (getattr(message, "entities", None) or ()):
+		if getattr(ent, "url", None):
+			candidate_urls.append(str(ent.url))
+	for ent in (getattr(message, "caption_entities", None) or ()):
+		if getattr(ent, "url", None):
+			candidate_urls.append(str(ent.url))
+	raw_text = (message.text or message.caption or "")
+	if raw_text:
+		candidate_urls.append(raw_text)
+
+	if db is not None:
+		for candidate in candidate_urls:
+			m = _PREVIEW_TOKEN_RE.search(candidate)
+			if m:
+				ref = await db.get_preview_message_ref(m.group(1))
+				if ref is not None:
+					return ref
+
+	for candidate in candidate_urls:
+		m_link = _TG_MSG_LINK_RE.search(candidate)
+		if m_link:
+			return int(f"-100{m_link.group(1)}"), int(m_link.group(2))
+
+	return None
+
+
+@settings_router.message(F.forward_origin | F.text.regexp(r"https?://t\.me/c/\d+/\d+"))
+async def msg_dm_delete_forwarded(message: Message):
+	"""Delete original message in source channel/chat when forwarded or linked in DM."""
+	tr = get_user_translator(message)
+	target = await _resolve_forwarded_delete_target(message, _db)
+	if target is None:
+		if getattr(message, "forward_origin", None) is not None:
+			await message.answer(tr.t("bot.fwd_delete_unavailable"))
+		return
+
+	src_chat_id, src_msg_id = target
+	try:
+		await message.bot.delete_message(chat_id=src_chat_id, message_id=src_msg_id)
+	except TelegramBadRequest as exc:
+		await message.answer(tr.t("bot.fwd_delete_failed", error=escape(str(exc))))
+		return
+	await message.answer(tr.t("bot.fwd_deleted"))
 
 
 def _safe_int(value: str) -> int | None:

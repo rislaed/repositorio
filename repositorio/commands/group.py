@@ -357,6 +357,23 @@ async def cmd_group_events(message: Message):
 	)
 
 
+@group_router.message(Command("del"))
+async def cmd_group_delete_reply(message: Message):
+	"""Delete the replied-to message inside this group/topic."""
+	target = getattr(message, "reply_to_message", None)
+	if target is None or message.bot is None:
+		return
+	try:
+		await message.bot.delete_message(chat_id=message.chat.id, message_id=target.message_id)
+	except Exception:
+		log.debug("Failed to delete replied message %d in chat %d", target.message_id, message.chat.id, exc_info=True)
+		return
+	try:
+		await message.bot.delete_message(chat_id=message.chat.id, message_id=message.message_id)
+	except Exception:
+		pass
+
+
 @group_router.message(HasPendingRuleInput("grpcfg"))
 async def msg_group_pending_rule(message: Message):
 	"""Consume group ForceReply adding branch/user regex or blacklist rules."""

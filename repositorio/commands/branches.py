@@ -1,4 +1,4 @@
-"""DM commands for managing branch, event, and user filters across bindings."""
+"""DM commands for managing branch, path, event, and user filters across bindings."""
 
 from html import escape
 import json
@@ -21,6 +21,33 @@ branches_router = Router()
 branches_router.message.filter(OwnerOnly())
 
 _db: Database | None = None
+
+_RULE_CLI_SPEC: dict[str, dict[str, str]] = {
+	"branch": {
+		"attr": "branch_filter",
+		"cb_tag": "brs",
+		"usage_key": "bot.branches_usage",
+		"header_key": "bot.branches_header",
+		"updated_key": "bot.branches_updated",
+		"btn_key": "bot.cfg_btn_branches",
+	},
+	"user": {
+		"attr": "user_filter",
+		"cb_tag": "usrs",
+		"usage_key": "bot.users_usage",
+		"header_key": "bot.users_header",
+		"updated_key": "bot.users_updated",
+		"btn_key": "bot.cfg_btn_users",
+	},
+	"path": {
+		"attr": "path_filter",
+		"cb_tag": "pts",
+		"usage_key": "bot.paths_usage",
+		"header_key": "bot.paths_header",
+		"updated_key": "bot.paths_updated",
+		"btn_key": "bot.cfg_btn_paths",
+	},
+}
 
 
 def set_database(db: Database):
@@ -76,13 +103,12 @@ async def resolve_binding_args(
 	return repo, target_sub, rest, None
 
 
-@branches_router.message(Command("branches"))
-async def cmd_branches(message: Message):
-	"""Set or view branch filter rules for a repository or `#sub_id` binding."""
+async def _handle_rule_filter_command(message: Message, kind: str) -> None:
+	spec = _RULE_CLI_SPEC[kind]
 	tr = get_translator(await _db.get_language())
 	parts = (message.text or "").split()
 	if len(parts) < 2:
-		await message.answer(tr.t("bot.branches_usage"))
+		await message.answer(tr.t(spec["usage_key"]))
 		return
 
 	repo, target_sub, rest, error = await resolve_binding_args(_db, parts, message.chat.id, tr)
@@ -90,26 +116,28 @@ async def cmd_branches(message: Message):
 		await message.answer(error)
 		return
 
+	chat_titles = await _db.get_chat_titles()
+
 	if not rest:
 		subs = [target_sub] if target_sub is not None else await _db.get_subscriptions_by_repo_id(repo.id)
 		if not subs:
 			await message.answer(tr.t("bot.branches_no_subs"))
 			return
-		lines = [tr.t("bot.branches_header", repo=escape(repo.full_name))]
+		lines = [tr.t(spec["header_key"], repo=escape(repo.full_name))]
 		for sub in subs:
 			lines.append(
 				tr.t(
 					"bot.binding_filter_line",
 					id=sub.id,
-					target=escape(mask_subscription_target(sub)),
-					value=escape(format_rules_summary(sub.branch_filter)),
+					target=escape(mask_subscription_target(sub, chat_titles)),
+					value=escape(format_rules_summary(getattr(sub, spec["attr"]))),
 				)
 			)
 		markup = (
 			InlineKeyboardMarkup(inline_keyboard=[[
 				InlineKeyboardButton(
-					text=tr.t("bot.cfg_btn_branches", badge=""),
-					callback_data=f"cfg:brs:{target_sub.id}:0",
+					text=tr.t(spec["btn_key"], badge=""),
+					callback_data=f"cfg:{spec['cb_tag']}:{target_sub.id}:0",
 				)
 			]])
 			if target_sub is not None
@@ -119,24 +147,35 @@ async def cmd_branches(message: Message):
 		return
 
 	tokens = split_rule_tokens(" ".join(rest), split_spaces=True)
+	if kind == "user":
+		tokens = [
+			("!" + tok[1:].lstrip("@")) if tok.startswith("!") else tok.lstrip("@")
+			for tok in tokens
+		]
 	serialized, err = validate_and_serialize_cli_rules(tokens)
 	if err is not None:
 		await message.answer(tr.t("bot.filter_rule_invalid", rule=escape(" ".join(rest)), error=escape(err)))
 		return
 
-	updated = await _db.update_subscription_branches_by_id(target_sub.id, serialized)
+	if kind == "branch":
+		updated = await _db.update_subscription_branches_by_id(target_sub.id, serialized)
+	elif kind == "user":
+		updated = await _db.update_subscription_users_by_id(target_sub.id, serialized)
+	else:
+		updated = await _db.update_subscription_paths_by_id(target_sub.id, serialized)
+
 	if updated:
 		markup = InlineKeyboardMarkup(inline_keyboard=[[
 			InlineKeyboardButton(
-				text=tr.t("bot.cfg_btn_branches", badge=""),
-				callback_data=f"cfg:brs:{target_sub.id}:0",
+				text=tr.t(spec["btn_key"], badge=""),
+				callback_data=f"cfg:{spec['cb_tag']}:{target_sub.id}:0",
 			)
 		]])
 		await message.answer(
 			tr.t(
-				"bot.branches_updated",
+				spec["updated_key"],
 				repo=escape(repo.full_name),
-				target=escape(mask_subscription_target(target_sub)),
+				target=escape(mask_subscription_target(target_sub, chat_titles)),
 				id=target_sub.id,
 				pattern=escape(format_rules_summary(serialized)),
 			),
@@ -144,80 +183,24 @@ async def cmd_branches(message: Message):
 		)
 	else:
 		await message.answer(tr.t("bot.sub_missing"))
+
+
+@branches_router.message(Command("branches"))
+async def cmd_branches(message: Message):
+	"""Set or view branch filter rules for a repository or `#sub_id` binding."""
+	await _handle_rule_filter_command(message, "branch")
 
 
 @branches_router.message(Command("users"))
 async def cmd_users(message: Message):
 	"""Set or view user/author filter rules for a repository or `#sub_id` binding."""
-	tr = get_translator(await _db.get_language())
-	parts = (message.text or "").split()
-	if len(parts) < 2:
-		await message.answer(tr.t("bot.users_usage"))
-		return
+	await _handle_rule_filter_command(message, "user")
 
-	repo, target_sub, rest, error = await resolve_binding_args(_db, parts, message.chat.id, tr)
-	if error:
-		await message.answer(error)
-		return
 
-	if not rest:
-		subs = [target_sub] if target_sub is not None else await _db.get_subscriptions_by_repo_id(repo.id)
-		if not subs:
-			await message.answer(tr.t("bot.branches_no_subs"))
-			return
-		lines = [tr.t("bot.users_header", repo=escape(repo.full_name))]
-		for sub in subs:
-			lines.append(
-				tr.t(
-					"bot.binding_filter_line",
-					id=sub.id,
-					target=escape(mask_subscription_target(sub)),
-					value=escape(format_rules_summary(sub.user_filter)),
-				)
-			)
-		markup = (
-			InlineKeyboardMarkup(inline_keyboard=[[
-				InlineKeyboardButton(
-					text=tr.t("bot.cfg_btn_users", badge=""),
-					callback_data=f"cfg:usrs:{target_sub.id}:0",
-				)
-			]])
-			if target_sub is not None
-			else None
-		)
-		await message.answer("\n".join(lines), reply_markup=markup)
-		return
-
-	tokens = split_rule_tokens(" ".join(rest), split_spaces=True)
-	normalized = [
-		("!" + tok[1:].lstrip("@")) if tok.startswith("!") else tok.lstrip("@")
-		for tok in tokens
-	]
-	serialized, err = validate_and_serialize_cli_rules(normalized)
-	if err is not None:
-		await message.answer(tr.t("bot.filter_rule_invalid", rule=escape(" ".join(rest)), error=escape(err)))
-		return
-
-	updated = await _db.update_subscription_users_by_id(target_sub.id, serialized)
-	if updated:
-		markup = InlineKeyboardMarkup(inline_keyboard=[[
-			InlineKeyboardButton(
-				text=tr.t("bot.cfg_btn_users", badge=""),
-				callback_data=f"cfg:usrs:{target_sub.id}:0",
-			)
-		]])
-		await message.answer(
-			tr.t(
-				"bot.users_updated",
-				repo=escape(repo.full_name),
-				target=escape(mask_subscription_target(target_sub)),
-				id=target_sub.id,
-				pattern=escape(format_rules_summary(serialized)),
-			),
-			reply_markup=markup,
-		)
-	else:
-		await message.answer(tr.t("bot.sub_missing"))
+@branches_router.message(Command("paths"))
+async def cmd_paths(message: Message):
+	"""Set or view file path filter rules for a repository or `#sub_id` binding."""
+	await _handle_rule_filter_command(message, "path")
 
 
 @branches_router.message(Command("events"))
@@ -239,13 +222,14 @@ async def cmd_events(message: Message):
 		if not subs:
 			await message.answer(tr.t("bot.branches_no_subs"))
 			return
+		chat_titles = await _db.get_chat_titles()
 		lines = [tr.t("bot.events_header", repo=escape(repo.full_name))]
 		for sub in subs:
 			lines.append(
 				tr.t(
 					"bot.binding_filter_line",
 					id=sub.id,
-					target=escape(mask_subscription_target(sub)),
+					target=escape(mask_subscription_target(sub, chat_titles)),
 					value=escape(format_events_summary(sub.events)),
 				)
 			)
@@ -268,11 +252,12 @@ async def cmd_events(message: Message):
 
 	updated = await _db.update_subscription_events_by_id(target_sub.id, events_str)
 	if updated:
+		chat_titles = await _db.get_chat_titles()
 		await message.answer(
 			tr.t(
 				"bot.events_updated",
 				repo=escape(repo.full_name),
-				target=escape(mask_subscription_target(target_sub)),
+				target=escape(mask_subscription_target(target_sub, chat_titles)),
 				id=target_sub.id,
 				events=escape(format_events_summary(events_str)),
 			)

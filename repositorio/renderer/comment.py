@@ -14,10 +14,12 @@ from .components import (
 	create_card,
 	draw_accent_bar,
 	draw_avatar,
+	draw_card_title,
 	draw_context_header,
 	draw_reply_arrow,
 	draw_text_ellipsis,
 	draw_text_shadowed,
+	measure_card_title,
 	measure_text,
 	resolve_card_height,
 	set_font,
@@ -52,6 +54,7 @@ def render_comment_card(
 	avatars: dict[str, cairo.ImageSurface | None],
 	tail_rng: random.Random | None = None,
 	lang: str = "en",
+	min_size_mode: str = "auto",
 ) -> bytes:
 	"""Render a comment-event card and return PNG bytes."""
 	tr = get_translator(lang)
@@ -62,6 +65,11 @@ def render_comment_card(
 	# Height pre-calculation
 	# ------------------------------------------------------------------
 	raw_height = CARD_PADDING + HEADER_HEIGHT
+
+	has_context_title = bool(event.context_title and event.context_title.strip())
+	if has_context_title:
+		title_h = measure_card_title(event.context_title.splitlines()[0].strip(), content_w)
+		raw_height += SECTION_GAP + title_h
 
 	has_reply = bool(event.reply_to_body and event.reply_to_body.strip())
 	if has_reply:
@@ -81,12 +89,12 @@ def render_comment_card(
 	raw_height += SECTION_GAP + body_h
 	raw_height += SECTION_GAP + AVATAR_RENDER_SIZE + CARD_PADDING
 
-	height = resolve_card_height(raw_height, CARD_WIDTH)
+	height = resolve_card_height(raw_height, CARD_WIDTH, min_size_mode=min_size_mode)
 
 	# ------------------------------------------------------------------
 	# Surface
 	# ------------------------------------------------------------------
-	surface, ctx = create_card(CARD_WIDTH, height, tail_rng=tail_rng)
+	surface, ctx = create_card(CARD_WIDTH, height, tail_rng=tail_rng, min_size_mode=min_size_mode)
 	draw_accent_bar(ctx, 0, height, ACCENT_COMMENT)
 
 	y = float(CARD_PADDING)
@@ -97,6 +105,12 @@ def render_comment_card(
 		event.context_type, event.context_ref, event.context_branch, ACCENT_COMMENT,
 	)
 	y += HEADER_HEIGHT
+
+	# --- Commit / PR subject title (unified style across all cards) ---
+	if has_context_title:
+		y += SECTION_GAP
+		ctx_line = event.context_title.splitlines()[0].strip()
+		y += draw_card_title(ctx, x_start, y, ctx_line, content_w)
 
 	# --- Original message (up to 2 lines, no italics) with arrow after it ---
 	if has_reply:

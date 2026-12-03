@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from aiogram.exceptions import TelegramNetworkError
 from aiohttp import web
 
 from .consts import WEBHOOK_SERVER_HOST, WEBHOOK_SERVER_PORT, DEBUGGING_ENABLED
@@ -11,6 +12,7 @@ from .server import create_webhook_app
 from .transports import (
 	DiscordTransport,
 	NotificationDispatcher,
+	PreviewStore,
 	SingleDiffController,
 	TelegramTransport,
 	create_diff_router,
@@ -18,7 +20,7 @@ from .transports import (
 from .commands import create_commands_router
 from .commands.repos import set_database as set_repos_db
 from .commands.branches import set_database as set_branches_db
-from .commands.settings import set_database as set_settings_db
+from .commands.settings import set_database as set_settings_db, set_dispatcher as set_settings_dispatcher
 from .commands.group import set_database as set_group_db
 from .utils.avatars import AvatarCache
 
@@ -50,7 +52,8 @@ async def start():
 	# Telegram bot, transports & unified dispatcher
 	bot = create_bot()
 	dp = create_dispatcher()
-	diff_controller = SingleDiffController()
+	preview_store = PreviewStore(db=db)
+	diff_controller = SingleDiffController(preview_store=preview_store, db=db, avatar_cache=avatar_cache)
 	dp.include_router(create_diff_router(diff_controller, bot, db))
 	dp.include_router(create_commands_router())
 
@@ -58,13 +61,14 @@ async def start():
 		db=db,
 		avatar_cache=avatar_cache,
 		transports={
-			"telegram": TelegramTransport(bot, diff_controller=diff_controller),
+			"telegram": TelegramTransport(bot, diff_controller=diff_controller, preview_store=preview_store, db=db),
 			"discord": DiscordTransport(),
 		},
 	)
+	set_settings_dispatcher(dispatcher)
 
 	# Webhook server
-	app = create_webhook_app(db, dispatcher)
+	app = create_webhook_app(db, dispatcher, preview_store=preview_store)
 	runner = web.AppRunner(app)
 	await runner.setup()
 	site = web.TCPSite(runner, WEBHOOK_SERVER_HOST, WEBHOOK_SERVER_PORT)
@@ -75,6 +79,9 @@ async def start():
 		# Run bot polling (blocks until stopped)
 		log.info("Starting Telegram bot polling...")
 		await dp.start_polling(bot)
+	except TelegramNetworkError:
+		log.critical("Telegram connection cannot be established, check REPOSITORIO_TELEGRAM_PROXY settings.")
+		raise
 	finally:
 		log.info("Shutting down...")
 		await runner.cleanup()

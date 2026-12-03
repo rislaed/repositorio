@@ -49,9 +49,54 @@ class BrowserState:
 	selected_repo_ids: set[int] = field(default_factory=set)
 	selected_remote_indices: set[int] = field(default_factory=set)
 	remote_items: list[tuple[str, str]] = field(default_factory=list)  # (platform, full_name)
+	remote_errors: dict[str, str] = field(default_factory=dict)  # platform -> error string
 	target_chat_id: int | None = None
+	target_thread_id: int = 0
+	target_thread_title: str = ""
 	owner_idx: int | None = None
 	page: int = 0
+
+
+def normalize_target_name(raw_name: str) -> str:
+	"""Normalize `owner/repo`, `owner`, or `group/sub/*` (`owner` -> `owner/*`)."""
+	cleaned = (raw_name or "").strip().strip("/")
+	if not cleaned:
+		return ""
+	if "/" not in cleaned:
+		return f"{cleaned}/*"
+	return cleaned
+
+
+def is_org_target(full_name: str) -> bool:
+	return (full_name or "").endswith("/*")
+
+
+def is_managed_webhook_id(webhook_id: str | None) -> bool:
+	return bool(webhook_id and webhook_id.isdigit())
+
+
+def format_repo_status_icon(repo: Repository) -> str:
+	if repo.webhook_id == "manual":
+		return "🔧 "
+	if repo.webhook_id:
+		return "✅ "
+	return "⚠️ "
+
+
+def build_manual_webhook_instructions(repo: Repository, tr: Translator) -> str:
+	"""Format copy-ready manual webhook URL, secret, and setup instructions for GitHub/GitLab."""
+	adapter = get_platform(repo.platform)
+	hook_path = adapter.hook_path if adapter else f"/{repo.platform}/hook"
+	webhook_url = f"{WEBHOOK_BASE_URL}{hook_path}"
+	scope_note = tr.t("bot.manual_hook_org_note") if is_org_target(repo.full_name) else ""
+	key = "bot.manual_hook_gitlab" if repo.platform == "gitlab" else "bot.manual_hook_github"
+	return tr.t(
+		key,
+		repo=escape(repo.full_name),
+		url=escape(webhook_url),
+		secret=escape(repo.webhook_secret),
+		scope_note=scope_note,
+	)
 
 
 _browser_states: dict[tuple[int, int, str], BrowserState] = {}
@@ -216,6 +261,7 @@ def _render_owner_repos_page(
 	btns: list[InlineKeyboardButton] = []
 	for repo in slice_repos:
 		_, short_name = split_repo_owner(repo.full_name)
+		label_name = "* (org)" if short_name == "*" else short_name
 		if state.multi_mode:
 			icon = "☑️ " if repo.id in state.selected_repo_ids else "⬜ "
 			cb = f"{cb_prefix}:tog:{repo.id}:{owner_idx}:{page}"
@@ -223,9 +269,9 @@ def _render_owner_repos_page(
 			if bound_repo_ids is not None:
 				icon = "⚙️ " if repo.id in bound_repo_ids else "➕ "
 			else:
-				icon = "✅ " if repo.webhook_id else "⚠️ "
+				icon = format_repo_status_icon(repo)
 			cb = single_repo_cb_fn(repo)
-		btns.append(InlineKeyboardButton(text=f"{icon}{short_name}", callback_data=cb))
+		btns.append(InlineKeyboardButton(text=f"{icon}{label_name}", callback_data=cb))
 	for i in range(0, len(btns), 2):
 		rows.append(btns[i : i + 2])
 
@@ -321,15 +367,22 @@ def _action_rows(
 
 
 async def refresh_remote_repos(state: BrowserState) -> list[tuple[str, str]]:
-	"""Fetch accessible `(platform, full_name)` pairs across all configured source adapters."""
+	"""Fetch accessible `(platform, full_name)` pairs and collect any per-platform API diagnostics."""
 	adapters = list(PLATFORMS.values())
 	results = await asyncio.gather(*(a.fetch_accessible_repos() for a in adapters), return_exceptions=True)
 	items: list[tuple[str, str]] = []
+	errors: dict[str, str] = {}
 	for adapter, res in zip(adapters, results):
 		if isinstance(res, list):
 			for fn in res:
 				items.append((adapter.name, fn))
+			err = adapter.get_last_error()
+			if err:
+				errors[adapter.display_name] = err
+		elif isinstance(res, Exception):
+			errors[adapter.display_name] = str(res)
 	state.remote_items = items
+	state.remote_errors = errors
 	state.selected_remote_indices.clear()
 	return items
 
@@ -341,13 +394,20 @@ def build_remote_add_view(
 	*,
 	back_cb: str = "cfg:repos",
 ) -> tuple[str, InlineKeyboardMarkup]:
-	"""Render hierarchical Author->Short Repo picker for adding repos directly from GitHub/GitLab."""
+	"""Render hierarchical Author->Short Repo picker + org wildcard & manual webhook option."""
+	diag_lines = [
+		f"⚠️ <b>{escape(plat)}:</b> <code>{escape(err)}</code>"
+		for plat, err in state.remote_errors.items()
+	]
 	if not state.remote_items:
-		text = f"{tr.t('bot.add_remote_title')}\n\n{tr.t('bot.add_remote_empty')}"
-		markup = InlineKeyboardMarkup(inline_keyboard=[[
-			InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data=back_cb)
-		]])
-		return text, markup
+		parts = [tr.t("bot.add_remote_title"), "", tr.t("bot.add_remote_empty")]
+		if diag_lines:
+			parts.extend(["", *diag_lines])
+		markup = InlineKeyboardMarkup(inline_keyboard=[
+			[InlineKeyboardButton(text=tr.t("bot.cfg_btn_add_manual"), callback_data="cfg:manual:open")],
+			[InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data=back_cb)],
+		])
+		return "\n".join(parts), markup
 
 	existing_set = {(r.platform.lower(), r.full_name.lower()) for r in existing_repos}
 	indexed_items = [(idx, plat, fn) for idx, (plat, fn) in enumerate(state.remote_items)]
@@ -371,6 +431,8 @@ def build_remote_add_view(
 			tr.t("bot.add_remote_title"),
 			tr.t("bot.browser_pick_owner", owners=len(grouped), repos=len(state.remote_items)),
 		]
+		if diag_lines:
+			lines.extend(["", *diag_lines])
 		rows: list[list[InlineKeyboardButton]] = []
 		btns: list[InlineKeyboardButton] = []
 		for offset, (owner, items) in enumerate(slice_owners):
@@ -391,7 +453,7 @@ def build_remote_add_view(
 				text=tr.t("bot.browser_btn_multi_off" if state.multi_mode else "bot.browser_btn_multi_on"),
 				callback_data=f"cfg:add:ms:-1:{page}",
 			),
-			InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data=back_cb),
+			InlineKeyboardButton(text=tr.t("bot.cfg_btn_add_manual"), callback_data="cfg:manual:open"),
 		]
 		if state.multi_mode and state.selected_remote_indices:
 			rows.append([
@@ -401,9 +463,11 @@ def build_remote_add_view(
 				)
 			])
 		rows.append(ctrl)
+		rows.append([InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data=back_cb)])
 		return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
 
 	owner_name, owner_items = grouped[state.owner_idx]
+	owner_platforms = sorted({plat for _, plat, _ in owner_items})
 	total_pages = max(1, (len(owner_items) + _REPOS_PER_PAGE - 1) // _REPOS_PER_PAGE)
 	page = max(0, min(state.page, total_pages - 1))
 	state.page = page
@@ -414,6 +478,8 @@ def build_remote_add_view(
 		tr.t("bot.add_remote_title"),
 		tr.t("bot.browser_owner_repos", owner=escape(owner_name), count=len(owner_items)),
 	]
+	if diag_lines:
+		lines.extend(["", *diag_lines])
 	rows = []
 	btns = []
 	for item_idx, plat, fn in slice_items:
@@ -431,6 +497,22 @@ def build_remote_add_view(
 
 	if total_pages > 1:
 		rows.append(_nav_row(f"cfg:add:pg:{state.owner_idx}", page, total_pages))
+
+	# Whole-organization wildcard hook button(s) per platform present in this owner group
+	org_target = f"{owner_name}/*"
+	org_btns: list[InlineKeyboardButton] = []
+	for plat in owner_platforms:
+		if (plat.lower(), org_target.lower()) not in existing_set:
+			icon = "🦊 " if plat == "gitlab" else "🐙 "
+			prefix_lbl = f"{icon}" if len(owner_platforms) > 1 else ""
+			org_btns.append(
+				InlineKeyboardButton(
+					text=tr.t("bot.add_remote_btn_org", target=f"{prefix_lbl}{org_target}"),
+					callback_data=f"cfg:add:org:{state.owner_idx}:{plat}",
+				)
+			)
+	if org_btns:
+		rows.append(org_btns)
 
 	if state.multi_mode:
 		batch_row = [
@@ -464,16 +546,36 @@ async def install_repo_with_webhook(db: Database, platform: str, full_name: str,
 	adapter = get_platform(platform)
 	if adapter is None:
 		return False, f"Unknown platform: {platform}"
-	existing = await db.get_repository(full_name)
+	normalized = normalize_target_name(full_name)
+	existing = await db.get_repository_by_platform(adapter.name, normalized)
 	if existing is not None:
 		return False, "already_exists"
 
 	webhook_secret = secrets.token_hex(16)
 	webhook_url = f"{WEBHOOK_BASE_URL}{adapter.hook_path}"
-	webhook_id = await adapter.create_webhook(full_name, webhook_url, webhook_secret)
-	repo_id = await db.add_repository(adapter.name, full_name, webhook_id, webhook_secret)
+	webhook_id = await adapter.create_webhook(normalized, webhook_url, webhook_secret)
+	repo_id = await db.add_repository(adapter.name, normalized, webhook_id, webhook_secret)
 	await db.add_subscription(repo_id, chat_id, transport="telegram")
 	return True, str(webhook_id or "pending")
+
+
+async def install_repo_manual(db: Database, platform: str, full_name: str, chat_id: int) -> tuple[bool, Repository | str]:
+	"""Save a repository with manual webhook configuration (`webhook_id='manual'`) and subscribe *chat_id*."""
+	adapter = get_platform(platform)
+	if adapter is None:
+		return False, f"Unknown platform: {platform}"
+	normalized = normalize_target_name(full_name)
+	if not normalized:
+		return False, "empty_name"
+	existing = await db.get_repository_by_platform(adapter.name, normalized)
+	if existing is not None:
+		return False, "already_exists"
+
+	webhook_secret = secrets.token_hex(16)
+	repo_id = await db.add_repository(adapter.name, normalized, "manual", webhook_secret)
+	await db.add_subscription(repo_id, chat_id, transport="telegram")
+	repo = await db.get_repository_by_id(repo_id)
+	return (True, repo) if repo is not None else (False, "db_error")
 
 
 def handle_connected_browser_action(

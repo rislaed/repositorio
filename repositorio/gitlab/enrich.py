@@ -7,23 +7,33 @@ from urllib.parse import quote
 
 import aiohttp
 
-from ..consts import AVATAR_DOWNLOAD_SIZE, GITLAB_BOT_TOKEN, MAX_COMMITS_HEAD, MAX_COMMITS_TAIL
-from ..events import CommitInfo, FileDiff, PushEvent, ReleaseEvent, RepositoryEvent
+from ..consts import AVATAR_DOWNLOAD_SIZE, GITLAB_BOT_TOKEN, GITLAB_URL, MAX_COMMITS_HEAD, MAX_COMMITS_TAIL
+from ..events import CommentEvent, CommitInfo, FileDiff, PushEvent, ReleaseEvent, RepositoryEvent, UserInfo
 from ..utils.avatars import gravatar_avatar_url
 from ..utils.text import split_commit_message
 
 log = logging.getLogger(__name__)
 
-_API_BASE = "https://gitlab.com/api/v4"
+_API_BASE = f"{GITLAB_URL}/api/v4"
+_last_fetch_error: str = ""
 
 
-def _gitlab_headers() -> dict[str, str]:
-	return {"PRIVATE-TOKEN": GITLAB_BOT_TOKEN} if GITLAB_BOT_TOKEN else {}
+def get_last_gitlab_error() -> str:
+	return _last_fetch_error
 
 
-async def _fetch_json(session: aiohttp.ClientSession, url: str) -> dict | list | None:
+def _gitlab_headers(*, authenticated: bool = True) -> dict[str, str]:
+	return {"PRIVATE-TOKEN": GITLAB_BOT_TOKEN} if (authenticated and GITLAB_BOT_TOKEN) else {}
+
+
+async def _fetch_json(session: aiohttp.ClientSession, url: str, *, allow_anon_fallback: bool = True) -> dict | list | None:
 	try:
-		async with session.get(url, headers=_gitlab_headers(), timeout=aiohttp.ClientTimeout(total=6)) as resp:
+		async with session.get(url, headers=_gitlab_headers(authenticated=True), timeout=aiohttp.ClientTimeout(total=8)) as resp:
+			if resp.status in (401, 403) and allow_anon_fallback and GITLAB_BOT_TOKEN:
+				async with session.get(url, headers=_gitlab_headers(authenticated=False), timeout=aiohttp.ClientTimeout(total=8)) as anon_resp:
+					if anon_resp.status == 200:
+						return await anon_resp.json()
+					return None
 			if resp.status != 200:
 				return None
 			return await resp.json()
@@ -73,7 +83,7 @@ async def _enrich_push(session: aiohttp.ClientSession, event: PushEvent) -> None
 		if include_patches:
 			commit_data, diff_data = await asyncio.gather(
 				_fetch_json(session, base),
-				_fetch_json(session, f"{base}/diff"),
+				_fetch_json(session, f"{base}/diff?per_page=100"),
 			)
 		else:
 			commit_data = await _fetch_json(session, base)
@@ -150,13 +160,187 @@ async def _enrich_release(session: aiohttp.ClientSession, event: ReleaseEvent) -
 			event.author.avatar_url = event.author.fallback_avatar_url
 
 
-async def enrich_gitlab_event(event: RepositoryEvent) -> None:
-	"""Fill commit diff stats, patches, and avatars omitted from GitLab payloads."""
-	if not GITLAB_BOT_TOKEN:
-		return
+def _find_parent_note_in_discussions(discussions: list | dict | None, discussion_id: str, note_id: str) -> dict | None:
+	if isinstance(discussions, dict):
+		notes = discussions.get("notes") or []
+	elif isinstance(discussions, list):
+		notes = None
+		for disc in discussions:
+			if isinstance(disc, dict) and str(disc.get("id") or "") == discussion_id:
+				notes = disc.get("notes") or []
+				break
+		if notes is None:
+			return None
+	else:
+		return None
+
+	prev_note: dict | None = None
+	for note in notes:
+		if not isinstance(note, dict):
+			continue
+		if note_id and str(note.get("id") or "") == note_id:
+			return prev_note
+		prev_note = note
+	return notes[0] if len(notes) > 1 else None
+
+
+async def _enrich_comment(session: aiohttp.ClientSession, event: CommentEvent, payload: dict) -> None:
+	encoded_proj = quote(event.repository, safe="")
+	attrs = payload.get("object_attributes") or {}
+	discussion_id = str(attrs.get("discussion_id") or "")
+
+	if event.context_type == "pull_request" and event.context_ref:
+		if not event.context_branch or not event.context_title:
+			mr_data = await _fetch_json(
+				session, f"{_API_BASE}/projects/{encoded_proj}/merge_requests/{quote(event.context_ref, safe='')}",
+			)
+			if isinstance(mr_data, dict):
+				if not event.context_branch:
+					event.context_branch = str(mr_data.get("source_branch") or mr_data.get("target_branch") or "")
+				if not event.context_title:
+					event.context_title = str(mr_data.get("title") or "")
+
+		if discussion_id and not event.reply_to_body:
+			disc_data = await _fetch_json(
+				session,
+				f"{_API_BASE}/projects/{encoded_proj}/merge_requests/{quote(event.context_ref, safe='')}/discussions/{quote(discussion_id, safe='')}",
+			)
+			parent = _find_parent_note_in_discussions(disc_data, discussion_id, event.comment_id)
+			if parent is not None:
+				event.reply_to_body = str(parent.get("body") or "")
+				event.reply_to_comment_id = str(parent.get("id") or "")
+				u = parent.get("author") or {}
+				if isinstance(u, dict):
+					uname = str(u.get("username") or "unknown")
+					event.reply_to_author = UserInfo(
+						username=uname,
+						display_name=str(u.get("name") or uname),
+						avatar_url=str(u.get("avatar_url") or ""),
+					)
+
+	elif event.context_type == "commit" and event.context_ref:
+		base_commit = f"{_API_BASE}/projects/{encoded_proj}/repository/commits/{quote(event.context_ref, safe='')}"
+		commit_data = None
+		if not event.context_title:
+			commit_data = await _fetch_json(session, base_commit)
+			if isinstance(commit_data, dict):
+				title, _ = split_commit_message(str(commit_data.get("message") or ""), str(commit_data.get("title") or ""))
+				event.context_title = title
+
+		if not event.context_branch:
+			refs_data = await _fetch_json(session, f"{base_commit}/refs?type=branch")
+			if isinstance(refs_data, list) and refs_data:
+				branch_names = [str(r.get("name") or "") for r in refs_data if isinstance(r, dict) and r.get("name")]
+				default_branch = str((payload.get("project") or {}).get("default_branch") or "")
+				if default_branch and default_branch in branch_names:
+					event.context_branch = default_branch
+				elif branch_names:
+					event.context_branch = branch_names[0]
+			if not event.context_branch:
+				default_branch = str((payload.get("project") or {}).get("default_branch") or "")
+				if default_branch:
+					event.context_branch = default_branch
+
+		if discussion_id and not event.reply_to_body:
+			disc_list = await _fetch_json(session, f"{base_commit}/discussions")
+			parent = _find_parent_note_in_discussions(disc_list, discussion_id, event.comment_id)
+			if parent is not None:
+				event.reply_to_body = str(parent.get("body") or "")
+				event.reply_to_comment_id = str(parent.get("id") or "")
+				u = parent.get("author") or {}
+				if isinstance(u, dict):
+					uname = str(u.get("username") or "unknown")
+					event.reply_to_author = UserInfo(
+						username=uname,
+						display_name=str(u.get("name") or uname),
+						avatar_url=str(u.get("avatar_url") or ""),
+					)
+
+
+async def fetch_gitlab_commit_push(project_full_name: str, commit_sha: str) -> PushEvent | None:
+	"""Fetch a single commit via GitLab REST API v4 and build a PushEvent with file patches."""
+	encoded_proj = quote(project_full_name, safe="")
+	base = f"{_API_BASE}/projects/{encoded_proj}/repository/commits/{quote(commit_sha, safe='')}"
+	async with aiohttp.ClientSession() as session:
+		commit_data, diff_data, refs_data = await asyncio.gather(
+			_fetch_json(session, base),
+			_fetch_json(session, f"{base}/diff?per_page=100"),
+			_fetch_json(session, f"{base}/refs?type=branch"),
+		)
+	if not isinstance(commit_data, dict):
+		return None
+	title, desc = split_commit_message(str(commit_data.get("message") or ""), str(commit_data.get("title") or ""))
+	email = str(commit_data.get("author_email") or "")
+	author_name = str(commit_data.get("author_name") or "unknown")
+	fallback_url = gravatar_avatar_url(email)
+	async with aiohttp.ClientSession() as session:
+		avatar_url = await _resolve_avatar_by_email(session, email)
+	author = UserInfo(
+		username=email or author_name,
+		display_name=author_name,
+		avatar_url=avatar_url or fallback_url,
+		fallback_avatar_url=fallback_url,
+	)
+	parsed_files: list[FileDiff] = []
+	if isinstance(diff_data, list):
+		for item in diff_data:
+			if not isinstance(item, dict):
+				continue
+			path = str(item.get("new_path") or item.get("old_path") or "")
+			if not path:
+				continue
+			if item.get("new_file"):
+				status = "added"
+			elif item.get("deleted_file"):
+				status = "removed"
+			elif item.get("renamed_file"):
+				status = "renamed"
+			else:
+				status = "modified"
+			patch = str(item.get("diff") or "")
+			f_add, f_del = _count_patch_changes(patch)
+			parsed_files.append(FileDiff(path=path, status=status, additions=f_add, deletions=f_del, patch=patch))
+	stats = commit_data.get("stats") or {}
+	branch = ""
+	if isinstance(refs_data, list) and refs_data:
+		branch = str(refs_data[0].get("name") or "")
+	sha = str(commit_data.get("id") or commit_sha)
+	parent_ids = commit_data.get("parent_ids") or []
+	before_sha = str(parent_ids[0]) if parent_ids else ""
+	return PushEvent(
+		repository=project_full_name,
+		platform="gitlab",
+		branch=branch,
+		forced=False,
+		before_sha=before_sha,
+		after_sha=sha,
+		sender=author,
+		additions=int(stats.get("additions", 0)),
+		deletions=int(stats.get("deletions", 0)),
+		url=str(commit_data.get("web_url") or f"{GITLAB_URL}/{project_full_name}/-/commit/{sha}"),
+		commits=[
+			CommitInfo(
+				sha=sha,
+				message=title or sha[:8],
+				description=desc,
+				author=author,
+				additions=int(stats.get("additions", 0)),
+				deletions=int(stats.get("deletions", 0)),
+				files_changed_override=len(parsed_files),
+				files=parsed_files,
+			)
+		],
+	)
+
+
+async def enrich_gitlab_event(event: RepositoryEvent, payload: dict | None = None) -> None:
+	"""Fill commit diff stats, patches, comment context/replies, and avatars omitted from GitLab payloads."""
 	if isinstance(event, PushEvent):
 		async with aiohttp.ClientSession() as session:
 			await _enrich_push(session, event)
+	elif isinstance(event, CommentEvent):
+		async with aiohttp.ClientSession() as session:
+			await _enrich_comment(session, event, payload or {})
 	elif isinstance(event, ReleaseEvent):
 		async with aiohttp.ClientSession() as session:
 			await _enrich_release(session, event)
@@ -199,17 +383,30 @@ async def fetch_gitlab_users(project_full_name: str, per_page: int = 40) -> list
 
 async def fetch_gitlab_accessible_repos(max_pages: int = 3) -> list[str]:
 	"""List projects accessible by the logged-in GitLab token (personal & groups)."""
+	global _last_fetch_error
+	_last_fetch_error = ""
 	if not GITLAB_BOT_TOKEN:
+		_last_fetch_error = "REPOSITORIO_GITLAB_TOKEN is empty"
 		return []
 	repos: list[str] = []
 	seen: set[str] = set()
 	async with aiohttp.ClientSession() as session:
 		for page in range(1, max_pages + 1):
-			data = await _fetch_json(
-				session,
+			url = (
 				f"{_API_BASE}/projects?membership=true&simple=true&per_page=100&page={page}"
-				"&order_by=last_activity_at",
+				"&order_by=last_activity_at"
 			)
+			try:
+				async with session.get(url, headers=_gitlab_headers(authenticated=True), timeout=aiohttp.ClientTimeout(total=8)) as resp:
+					if resp.status != 200:
+						_last_fetch_error = f"HTTP {resp.status}"
+						log.warning("GitLab /projects returned HTTP %d", resp.status)
+						break
+					data = await resp.json()
+			except Exception as exc:
+				_last_fetch_error = str(exc)
+				log.warning("GitLab /projects failed: %s", exc)
+				break
 			if not isinstance(data, list) or not data:
 				break
 			for item in data:
@@ -220,4 +417,27 @@ async def fetch_gitlab_accessible_repos(max_pages: int = 3) -> list[str]:
 						repos.append(fn)
 			if len(data) < 100:
 				break
+
+		# Also include projects belonging to accessible groups (e.g. shared groups)
+		if not _last_fetch_error:
+			groups_data = await _fetch_json(
+				session, f"{_API_BASE}/groups?min_access_level=10&per_page=100", allow_anon_fallback=False,
+			)
+			if isinstance(groups_data, list):
+				for grp in groups_data[:20]:
+					gid = grp.get("id") if isinstance(grp, dict) else None
+					if not gid:
+						continue
+					gprojs = await _fetch_json(
+						session,
+						f"{_API_BASE}/groups/{gid}/projects?include_subgroups=true&simple=true&per_page=100",
+						allow_anon_fallback=False,
+					)
+					if isinstance(gprojs, list):
+						for item in gprojs:
+							if isinstance(item, dict) and item.get("path_with_namespace"):
+								fn = str(item["path_with_namespace"])
+								if fn.lower() not in seen:
+									seen.add(fn.lower())
+									repos.append(fn)
 	return repos

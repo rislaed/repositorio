@@ -145,12 +145,27 @@ def _parse_pull_request(payload: dict) -> PullRequestEvent | None:
 		action = "merged" if pr.get("merged", False) else "closed"
 	elif action == "reopened":
 		action = "opened"
-	elif action != "opened":
+	elif action not in ("opened", "review_requested"):
 		return None
 
 	merged_by = None
 	if action == "merged" and pr.get("merged_by"):
 		merged_by = _parse_user(pr["merged_by"])
+
+	requested_reviewers: list[str] = []
+	if action == "review_requested":
+		rev = payload.get("requested_reviewer")
+		if isinstance(rev, dict) and rev.get("login"):
+			requested_reviewers.append(str(rev["login"]))
+		actor = _parse_user(payload.get("sender") or pr.get("user") or {})
+	else:
+		actor = _parse_user(pr.get("user", {}))
+
+	for u in pr.get("requested_reviewers") or []:
+		if isinstance(u, dict) and u.get("login"):
+			login = str(u["login"])
+			if login not in requested_reviewers:
+				requested_reviewers.append(login)
 
 	repo_data = payload.get("repository", {})
 	return PullRequestEvent(
@@ -161,7 +176,7 @@ def _parse_pull_request(payload: dict) -> PullRequestEvent | None:
 		title=pr.get("title", ""),
 		source_branch=pr.get("head", {}).get("ref", ""),
 		target_branch=pr.get("base", {}).get("ref", ""),
-		author=_parse_user(pr.get("user", {})),
+		author=actor,
 		additions=pr.get("additions", 0),
 		deletions=pr.get("deletions", 0),
 		files_changed=pr.get("changed_files", 0),
@@ -169,6 +184,8 @@ def _parse_pull_request(payload: dict) -> PullRequestEvent | None:
 		mergeable=pr.get("mergeable"),
 		merged_by=merged_by,
 		url=pr.get("html_url", ""),
+		draft=bool(pr.get("draft", False)),
+		requested_reviewers=requested_reviewers,
 	)
 
 
@@ -191,6 +208,8 @@ def _parse_issue_comment(payload: dict) -> CommentEvent | None:
 		body=comment.get("body", ""),
 		author=_parse_user(comment.get("user", {})),
 		url=comment.get("html_url") or issue.get("html_url", ""),
+		context_title=str(issue.get("title") or ""),
+		comment_id=str(comment.get("id") or ""),
 	)
 
 
@@ -209,6 +228,7 @@ def _parse_commit_comment(payload: dict) -> CommentEvent | None:
 		body=comment.get("body", ""),
 		author=_parse_user(comment.get("user", {})),
 		url=comment.get("html_url", ""),
+		comment_id=str(comment.get("id") or ""),
 	)
 
 
@@ -229,6 +249,9 @@ def _parse_pr_review_comment(payload: dict) -> CommentEvent | None:
 		body=comment.get("body", ""),
 		author=_parse_user(comment.get("user", {})),
 		url=comment.get("html_url") or pr.get("html_url", ""),
+		context_title=str(pr.get("title") or ""),
+		comment_id=str(comment.get("id") or ""),
+		reply_to_comment_id=str(comment.get("in_reply_to_id") or ""),
 	)
 
 
@@ -254,13 +277,16 @@ def _parse_release(payload: dict) -> ReleaseEvent | None:
 		commit_sha=target if is_sha else "",
 		branch="" if is_sha else target,
 		url=release.get("html_url", ""),
+		prerelease=bool(release.get("prerelease", False)),
 	)
 
 
 def _map_ci_status(conclusion: str | None) -> str:
 	if conclusion == "success":
 		return "success"
-	if conclusion in ("failure", "timed_out", "cancelled", "action_required"):
+	if conclusion == "cancelled":
+		return "canceled"
+	if conclusion in ("failure", "timed_out", "action_required"):
 		return "failure"
 	return "pending"
 
@@ -283,6 +309,7 @@ def _parse_check_suite(payload: dict) -> CIStatusEvent | None:
 		if context_type == "pull_request" and context_ref
 		else (f"https://github.com/{repo_name}/commit/{suite.get('head_sha', '')}/checks" if repo_name else "")
 	)
+	sender_login = str((payload.get("sender") or {}).get("login") or "")
 	return CIStatusEvent(
 		repository=repo_name,
 		platform="github",
@@ -292,6 +319,7 @@ def _parse_check_suite(payload: dict) -> CIStatusEvent | None:
 		status=_map_ci_status(suite.get("conclusion")),
 		pipeline_name=suite.get("app", {}).get("name") or "CI",
 		url=checks_url,
+		trigger_actor=sender_login,
 	)
 
 
@@ -301,7 +329,7 @@ def _parse_workflow_run(payload: dict) -> CIStatusEvent | None:
 
 	run = payload.get("workflow_run", {})
 	conclusion = run.get("conclusion")
-	if conclusion not in ("success", "failure", "cancelled", "timed_out"):
+	if conclusion not in ("success", "failure", "cancelled", "timed_out", "action_required"):
 		return None
 
 	status = _map_ci_status(conclusion)
@@ -312,6 +340,12 @@ def _parse_workflow_run(payload: dict) -> CIStatusEvent | None:
 		context_ref = str(pull_requests[0].get("number", context_ref))
 
 	repo_data = payload.get("repository", {})
+	actor_login = str(
+		(run.get("triggering_actor") or {}).get("login")
+		or (run.get("actor") or {}).get("login")
+		or (payload.get("sender") or {}).get("login")
+		or ""
+	)
 	return CIStatusEvent(
 		repository=repo_data.get("full_name", ""),
 		platform="github",
@@ -322,4 +356,5 @@ def _parse_workflow_run(payload: dict) -> CIStatusEvent | None:
 		pipeline_name=run.get("name", "CI"),
 		duration_seconds=run.get("run_duration_seconds"),
 		url=run.get("html_url", ""),
+		trigger_actor=actor_login,
 	)

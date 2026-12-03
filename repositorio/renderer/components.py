@@ -8,9 +8,11 @@ import random
 
 import cairo
 
+from ..consts import MAX_TITLE_LINES
 from ..i18n import Translator
 from .background import min_card_height_for_tail, render_tail_surface
 from .fonts import ensure_bundled_fonts
+from .markdown import draw_markdown_block, measure_markdown_block
 from .svg_icons import draw_svg_icon
 from .theme import (
 	ACCENT_BAR_WIDTH,
@@ -37,15 +39,16 @@ from .theme import (
 	COLOR_DELETIONS,
 	COLOR_MERGEABLE,
 	COLOR_PENDING,
+	ACCENT_CI_CANCELED,
 	CROSS_SIZE,
 	ELEMENT_GAP,
 	FONT_FAMILY,
-	FONT_FAMILY_MONO,
 	FONT_SIZE_HEADER,
 	FONT_SIZE_SMALL,
 	FONT_SIZE_STAT,
 	FONT_SIZE_TITLE,
 	HEADER_HEIGHT,
+	LINE_HEIGHT_TITLE,
 	MIN_CARD_HEIGHT,
 	PILL_BORDER_RADIUS,
 	PILL_FONT_SIZE,
@@ -92,10 +95,24 @@ def draw_rounded_rect_path(
 # Card creation / export
 # ---------------------------------------------------------------------------
 
-def resolve_card_height(raw_height: int | float, width: int = CARD_WIDTH, *, draw_tail: bool = True) -> int:
-	"""Clamp card height to the 4:1 minimum (and tail 1:2 minimum when tail is enabled)."""
-	floor_h = min_card_height_for_tail(width) if draw_tail else MIN_CARD_HEIGHT
-	return max(int(raw_height), floor_h)
+def resolve_card_height(
+	raw_height: int | float,
+	width: int = CARD_WIDTH,
+	*,
+	draw_tail: bool = True,
+	min_size_mode: str = "auto",
+) -> int:
+	"""Compute card height with configurable minimum size constraint (`auto`, `4:1`, `3:1`, `tail`)."""
+	content_h = max(1, int(math.ceil(raw_height)))
+	mode = (min_size_mode or "auto").strip().lower()
+	if mode == "4:1":
+		return max(content_h, width // 4)
+	if mode == "3:1":
+		return max(content_h, width // 3)
+	if mode == "tail":
+		floor_h = min_card_height_for_tail(width) if draw_tail else MIN_CARD_HEIGHT
+		return max(content_h, floor_h)
+	return content_h
 
 
 def apply_crisp_font_options(ctx: cairo.Context) -> None:
@@ -113,9 +130,10 @@ def create_card(
 	*,
 	tail_rng: random.Random | None = None,
 	draw_tail: bool = True,
+	min_size_mode: str = "auto",
 ) -> tuple[cairo.ImageSurface, cairo.Context]:
 	"""Create an ARGB32 surface on pure black, composite Zorix tail at top, and draw border."""
-	final_height = resolve_card_height(height, width, draw_tail=draw_tail)
+	final_height = resolve_card_height(height, width, draw_tail=draw_tail, min_size_mode=min_size_mode)
 	surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, width, final_height)
 	ctx = cairo.Context(surface)
 	apply_crisp_font_options(ctx)
@@ -437,6 +455,8 @@ def draw_avatar(
 
 _BRANCH_PREFIX_RULES: tuple[tuple[str, str, tuple[float, float, float]], ...] = (
 	("archive/", "archive", BRANCH_ICON_ARCHIVE),
+	("legacy/", "archive", BRANCH_ICON_ARCHIVE),
+	("old/", "archive", BRANCH_ICON_ARCHIVE),
 	("wip/", "wip", BRANCH_ICON_WIP),
 	("feature/", "feature", BRANCH_ICON_FEATURE),
 	("feat/", "feature", BRANCH_ICON_FEATURE),
@@ -476,7 +496,7 @@ def _measure_text_pill(ctx: cairo.Context, text: str, max_width: float | None = 
 	"""Measure dark icon+text pill dimensions ``(width, height, fitted_text)``."""
 	if not text:
 		return 0.0, 0.0, ""
-	set_font(ctx, FONT_FAMILY_MONO, PILL_FONT_SIZE)
+	set_font(ctx, FONT_FAMILY, PILL_FONT_SIZE)
 	ascent, descent, _, _, _ = ctx.font_extents()
 	ph = ascent + descent + PILL_PADDING_V * 2
 	icon_reserve = BRANCH_ICON_SIZE + BRANCH_ICON_GAP
@@ -503,7 +523,7 @@ def _draw_icon_pill(
 	if not fitted:
 		return 0.0
 
-	set_font(ctx, FONT_FAMILY_MONO, PILL_FONT_SIZE)
+	set_font(ctx, FONT_FAMILY, PILL_FONT_SIZE)
 	ascent = ctx.font_extents()[0]
 
 	draw_rounded_rect_path(ctx, x, y, pw, ph, PILL_BORDER_RADIUS)
@@ -579,7 +599,7 @@ def draw_tag_pill(
 def draw_pr_badge(ctx: cairo.Context, x: float, y_baseline: float, pr_number: int) -> float:
 	"""Draw a compact '#N' pull-request pill badge. Returns width drawn."""
 	label = f"#{pr_number}"
-	set_font(ctx, FONT_FAMILY_MONO, FONT_SIZE_SMALL, bold=True)
+	set_font(ctx, FONT_FAMILY, FONT_SIZE_SMALL, bold=True)
 	ascent, descent, _, _, _ = ctx.font_extents()
 	tw, _ = measure_text(ctx, label)
 	pad_h = 5
@@ -605,7 +625,7 @@ def draw_pr_badge(ctx: cairo.Context, x: float, y_baseline: float, pr_number: in
 
 
 # ---------------------------------------------------------------------------
-# SHA (trailing 7 chars)
+# SHA (leading 8 chars)
 # ---------------------------------------------------------------------------
 
 def draw_sha(
@@ -614,9 +634,9 @@ def draw_sha(
 	y: float,
 	sha: str,
 ) -> float:
-	"""Draw the last 7 characters of a SHA hash. Returns width."""
-	short = sha[-7:] if len(sha) > 7 else sha
-	set_font(ctx, FONT_FAMILY_MONO, FONT_SIZE_SMALL)
+	"""Draw the leading 8 characters of a SHA hash. Returns width."""
+	short = sha[:8] if len(sha) > 8 else sha
+	set_font(ctx, FONT_FAMILY, FONT_SIZE_SMALL)
 	draw_text_shadowed(ctx, x, y, short, TEXT_SECONDARY)
 	tw, _ = measure_text(ctx, short)
 	return tw
@@ -662,7 +682,7 @@ def measure_stat_badges(
 	translator: Translator | None = None,
 ) -> float:
 	"""Measure the total width of stat badges without drawing."""
-	set_font(ctx, FONT_FAMILY_MONO, FONT_SIZE_STAT)
+	set_font(ctx, FONT_FAMILY, FONT_SIZE_STAT)
 	parts = _build_stat_parts(additions, deletions, files, translator=translator)
 	total = 0.0
 	for text, _ in parts:
@@ -681,7 +701,7 @@ def draw_stat_badges(
 	translator: Translator | None = None,
 ) -> float:
 	"""Draw stat badges. *y* is text baseline. Returns total width."""
-	set_font(ctx, FONT_FAMILY_MONO, FONT_SIZE_STAT)
+	set_font(ctx, FONT_FAMILY, FONT_SIZE_STAT)
 	parts = _build_stat_parts(additions, deletions, files, translator=translator)
 	cx = x
 	for text, color in parts:
@@ -794,8 +814,8 @@ def draw_context_header(
 			ref_right_x = CARD_WIDTH - CARD_PADDING
 
 		if context_ref:
-			set_font(ctx, FONT_FAMILY_MONO, FONT_SIZE_SMALL)
-			short_sha = context_ref[-7:] if len(context_ref) > 7 else context_ref
+			set_font(ctx, FONT_FAMILY, FONT_SIZE_SMALL)
+			short_sha = context_ref[:8] if len(context_ref) > 8 else context_ref
 			tw_ref, _ = measure_text(ctx, short_sha)
 			draw_sha(ctx, ref_right_x - tw_ref, centered_baseline(ctx, hdr_mid), context_ref)
 			right_total += tw_ref + ELEMENT_GAP
@@ -935,14 +955,16 @@ def draw_check_circle(
 	cx: float,
 	cy: float,
 	radius: float,
-	state: bool | None,
+	state: bool | str | None,
 ) -> None:
-	"""Draw a vector status badge (green check / red cross / amber pending dot)."""
+	"""Draw a vector status badge (green check / red cross / gray dash / amber pending dot)."""
 	ctx.save()
 	if state is True:
 		color = COLOR_MERGEABLE
 	elif state is False:
 		color = COLOR_CONFLICT
+	elif state == "canceled":
+		color = ACCENT_CI_CANCELED
 	else:
 		color = COLOR_PENDING
 
@@ -966,6 +988,11 @@ def draw_check_circle(
 		ctx.line_to(cx + off, cy + off)
 		ctx.move_to(cx + off, cy - off)
 		ctx.line_to(cx - off, cy + off)
+		ctx.stroke()
+	elif state == "canceled":
+		off = radius * 0.44
+		ctx.move_to(cx - off, cy)
+		ctx.line_to(cx + off, cy)
 		ctx.stroke()
 	else:
 		ctx.arc(cx, cy, radius * 0.26, 0, 2 * math.pi)
@@ -998,3 +1025,38 @@ def draw_reply_arrow(
 	ctx.line_to(x + size - ah, y + size * 0.65 + ah)
 	ctx.stroke()
 	ctx.restore()
+
+
+def measure_card_title(
+	title: str,
+	max_width: float,
+	*,
+	max_lines: int = MAX_TITLE_LINES,
+) -> float:
+	"""Measure unified card subject title height (`FONT_SIZE_TITLE`, regular, Markdown enabled)."""
+	title_h, _ = measure_markdown_block(
+		title, max_width, max_lines,
+		FONT_SIZE_TITLE, LINE_HEIGHT_TITLE,
+	)
+	return max(float(LINE_HEIGHT_TITLE), title_h)
+
+
+def draw_card_title(
+	ctx: cairo.Context,
+	x: float,
+	y: float,
+	title: str,
+	max_width: float,
+	*,
+	max_lines: int = MAX_TITLE_LINES,
+	color: tuple[float, float, float] = TEXT_PRIMARY,
+) -> float:
+	"""Draw unified card subject title at top-left ``(x, y)`` and return drawn height."""
+	set_font(ctx, FONT_FAMILY, FONT_SIZE_TITLE)
+	ascent = ctx.font_extents()[0]
+	drawn_h = draw_markdown_block(
+		ctx, x, y + ascent,
+		title, max_width, max_lines,
+		FONT_SIZE_TITLE, LINE_HEIGHT_TITLE, color,
+	)
+	return max(float(LINE_HEIGHT_TITLE), drawn_h)

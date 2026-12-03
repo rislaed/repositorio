@@ -50,11 +50,11 @@ def sample_avatars() -> dict[str, cairo.ImageSurface | None]:
 	}
 
 
-def _assert_valid_card(png_bytes: bytes, filename: str) -> Image.Image:
+def _assert_valid_card(png_bytes: bytes, filename: str, *, min_height: int = 80) -> Image.Image:
 	assert png_bytes.startswith(b"\x89PNG\r\n\x1a\n"), f"{filename} is not a valid PNG"
 	img = Image.open(io.BytesIO(png_bytes))
 	assert img.width == CARD_WIDTH
-	assert img.height >= MIN_CARD_HEIGHT, f"{filename} shorter than 2:1 minimum ({img.height} < {MIN_CARD_HEIGHT})"
+	assert img.height >= min_height, f"{filename} shorter than minimum ({img.height} < {min_height})"
 
 	extrema = img.convert("RGB").getextrema()
 	assert any(lo < hi for lo, hi in extrema)
@@ -434,6 +434,7 @@ def test_render_comment_on_commit(sample_avatars):
 		context_type="commit",
 		context_ref="abcdef1234567890abcdef1234567890deadbeef",
 		context_branch="main",
+		context_title="perf(tail): speed up alpha bottom-row scan with getextrema()",
 		body="**Отличная оптимизация** — `getextrema()` работает за пару мс на 4K текстуре.\n- Кэширует `lowest_y`\n- См. [доки Pillow](https://pillow.readthedocs.io)",
 		author=UserInfo("alice", "Alice Dev", ""),
 	)
@@ -448,6 +449,7 @@ def test_render_comment_on_pr_with_reply_quote(sample_avatars):
 		context_type="pull_request",
 		context_ref="128",
 		context_branch="feat/zorix-tail-bg",
+		context_title="Add Zorix tail artwork background & contrast shadows",
 		reply_to_author=UserInfo("bob", "Bob Builder", ""),
 		reply_to_body="А что если в `zorix_tail.png` снизу встретится **полупрозрачный** пиксель — мы не обрежем кончик меха?",
 		body="**Нет**, обрезка идёт строго от `lowest_y + 1` вверх с ограничением **не меньше 1:2** от исходника, поэтому ~~срез хвоста~~ исключён при любом рандоме.",
@@ -464,6 +466,7 @@ def test_render_comment_without_branch(sample_avatars):
 		context_type="commit",
 		context_ref="99887766554433221100",
 		context_branch="",
+		context_title="build(staging): verify local webhook delivery container",
 		body="Verified locally on `staging`.",
 		author=UserInfo("bob", "Bob Builder", ""),
 	)
@@ -491,6 +494,7 @@ def test_render_comment_long_body_alpha_fade(sample_avatars):
 		context_type="pull_request",
 		context_ref="137",
 		context_branch="feature/137-comment-fade",
+		context_title="feat(comments): 10-line alpha fade and inline Markdown",
 		body=long_body,
 		author=UserInfo("rislaed", "RislaeD", ""),
 	)
@@ -637,6 +641,7 @@ def test_render_localized_russian_cards(sample_avatars):
 		context_type="pull_request",
 		context_ref="133",
 		context_branch="feat/i18n",
+		context_title="Add Russian TOML localization and unified card headers",
 		body="Проверены отступы, единая базовая линия и подпись рядом с автором.",
 		author=UserInfo("alice", "Alice Dev", ""),
 	)
@@ -659,3 +664,161 @@ def test_render_localized_russian_cards(sample_avatars):
 		render_event(release_ru, sample_avatars, tail_rng=random.Random(2121), lang="ru"),
 		"release_ru.png",
 	)
+
+
+def test_path_truncation_keeps_rightmost_directories_and_prefix_sha(sample_avatars):
+	from repositorio.renderer.components import apply_crisp_font_options, measure_text, set_font
+	from repositorio.renderer.diff import _truncate_path_keep_filename
+	from repositorio.renderer.theme import FONT_FAMILY
+
+	tmp = cairo.ImageSurface(cairo.FORMAT_ARGB32, 1, 1)
+	ctx = cairo.Context(tmp)
+	apply_crisp_font_options(ctx)
+	set_font(ctx, FONT_FAMILY, 11.5)
+
+	long_path = "src/java/zhekasmirnov/launcher/innercore/api/NativeCallback.java"
+	target_w = measure_text(ctx, "src/…/innercore/api/NativeCallback.java")[0] + 4.0
+	fitted = _truncate_path_keep_filename(ctx, long_path, target_w)
+	assert fitted == "src/…/innercore/api/NativeCallback.java"
+
+	comment_with_title = CommentEvent(
+		repository="zheka2304/innercore-1.16",
+		platform="gitlab",
+		context_type="commit",
+		context_ref="1202654f00000000000000000000000007fc93b5",
+		context_branch="master",
+		context_title="InnerCorePacket destructors no longer call themselves through the vtable",
+		body="вы расстроили деда :<",
+		author=UserInfo("rislaed", "RislaeD", ""),
+	)
+	_assert_valid_card(
+		render_event(comment_with_title, sample_avatars, tail_rng=random.Random(2222), lang="ru"),
+		"comment_commit_title.png",
+	)
+
+
+
+def test_batch_b_visual_cards_and_gitflow_icons(sample_avatars):
+	"""Render canceled CI, Draft PR, Pre-release, and legacy/hotfix branch icons."""
+	from repositorio.renderer.components import resolve_branch_pill
+
+	assert resolve_branch_pill("legacy/engine-v1")[0] == "archive"
+	assert resolve_branch_pill("old/unused")[0] == "archive"
+	assert resolve_branch_pill("hotfix/crash-on-join")[0] == "bug"
+	assert resolve_branch_pill("fix/typo")[0] == "bug"
+
+	ci_canceled = CIStatusEvent(
+		repository="team/core",
+		platform="gitlab",
+		context_type="commit",
+		context_ref="1a2b3c4d5e6f",
+		branch="feat/cleanup",
+		status="canceled",
+		pipeline_name="build-and-test",
+		duration_seconds=42,
+	)
+	_assert_valid_card(
+		render_event(ci_canceled, sample_avatars, tail_rng=random.Random(3001), lang="ru"),
+		"ci_canceled.png",
+	)
+
+	pr_draft = PullRequestEvent(
+		repository="team/core",
+		platform="github",
+		action="opened",
+		number=128,
+		title="Refactor world chunk generator pipeline",
+		source_branch="feat/chunk-pipeline",
+		target_branch="main",
+		author=UserInfo("rislaed", "RislaeD", ""),
+		draft=True,
+		additions=140,
+		deletions=62,
+		files_changed=7,
+		commits_count=3,
+	)
+	_assert_valid_card(
+		render_event(pr_draft, sample_avatars, tail_rng=random.Random(3002), lang="ru"),
+		"pr_draft.png",
+	)
+
+	rel_pre = ReleaseEvent(
+		repository="team/core",
+		platform="github",
+		tag="v2.1.0-beta.2",
+		name="Preview build beta 2",
+		body="- Experimental topic routing\n- Path glob filters",
+		author=UserInfo("rislaed", "RislaeD", ""),
+		prerelease=True,
+		commit_sha="998877665544",
+		branch="release/2.1",
+	)
+	_assert_valid_card(
+		render_event(rel_pre, sample_avatars, tail_rng=random.Random(3003), lang="ru"),
+		"release_prerelease.png",
+	)
+
+	push_gitflow = PushEvent(
+		repository="team/core",
+		platform="github",
+		branch="legacy/v1-api",
+		forced=False,
+		before_sha="111122223333",
+		after_sha="444455556666",
+		sender=UserInfo("rislaed", "RislaeD", ""),
+		commits=[
+			CommitInfo(
+				sha="444455556666",
+				message="cherry-pick hotfix into legacy/v1-api",
+				author=UserInfo("rislaed", "RislaeD", ""),
+				additions=3,
+				deletions=1,
+				files_modified=1,
+			)
+		],
+		additions=3,
+		deletions=1,
+	)
+	_assert_valid_card(
+		render_event(push_gitflow, sample_avatars, tail_rng=random.Random(3004), lang="ru"),
+		"push_legacy_branch.png",
+	)
+
+
+
+def test_card_size_modes_auto_and_constrained(sample_avatars):
+	"""Default 'auto' mode uses tight natural content height; explicit modes enforce their floors."""
+	from repositorio.renderer.background import min_card_height_for_tail
+
+	compact_ci = CIStatusEvent(
+		repository="team/core",
+		platform="github",
+		context_type="commit",
+		context_ref="1a2b3c4d",
+		branch="main",
+		status="success",
+		pipeline_name="CI",
+	)
+	img_auto = _assert_valid_card(
+		render_event(compact_ci, sample_avatars, tail_rng=random.Random(3101), min_size_mode="auto"),
+		"ci_size_auto.png",
+	)
+	img_4_1 = _assert_valid_card(
+		render_event(compact_ci, sample_avatars, tail_rng=random.Random(3101), min_size_mode="4:1"),
+		"ci_size_4_1.png",
+		min_height=CARD_WIDTH // 4,
+	)
+	img_3_1 = _assert_valid_card(
+		render_event(compact_ci, sample_avatars, tail_rng=random.Random(3101), min_size_mode="3:1"),
+		"ci_size_3_1.png",
+		min_height=CARD_WIDTH // 3,
+	)
+	img_tail = _assert_valid_card(
+		render_event(compact_ci, sample_avatars, tail_rng=random.Random(3101), min_size_mode="tail"),
+		"ci_size_tail.png",
+		min_height=min_card_height_for_tail(CARD_WIDTH),
+	)
+	assert img_auto.height < img_3_1.height
+	assert img_3_1.height >= CARD_WIDTH // 3
+	assert img_4_1.height >= CARD_WIDTH // 4
+	assert img_tail.height >= min_card_height_for_tail(CARD_WIDTH)

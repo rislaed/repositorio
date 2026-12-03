@@ -58,6 +58,44 @@ async def _get_bot_username(message: Message) -> str:
 		return ""
 
 
+def extract_chat_label(chat) -> str:
+	"""Extract human-readable Telegram chat or user title for labels and UI."""
+	if chat is None:
+		return ""
+	title = getattr(chat, "title", None) or getattr(chat, "full_name", None)
+	if title:
+		return str(title)
+	username = getattr(chat, "username", None)
+	if username:
+		return f"@{username}"
+	return ""
+
+
+def extract_topic_info(message: Message | None) -> tuple[int, str]:
+	"""Extract `(message_thread_id, topic_title)` when message is inside a forum topic."""
+	if message is None:
+		return 0, ""
+	raw_tid = getattr(message, "message_thread_id", None)
+	is_topic = bool(getattr(message, "is_topic_message", False))
+	tid = int(raw_tid) if raw_tid and (is_topic or raw_tid > 0) else 0
+	topic_title = ""
+	reply_msg = getattr(message, "reply_to_message", None)
+	if reply_msg is not None:
+		created = getattr(reply_msg, "forum_topic_created", None)
+		if created is not None and getattr(created, "name", None):
+			topic_title = str(created.name)
+	return tid, topic_title
+
+
+async def _remember_group_title(db: Database | None, msg: Message | None) -> str:
+	if msg is None:
+		return ""
+	label = extract_chat_label(getattr(msg, "chat", None))
+	if db is not None and label:
+		await db.update_subscription_labels_for_chat(msg.chat.id, label)
+	return label
+
+
 async def build_group_home_view(
 	db: Database,
 	chat_id: int,
@@ -66,11 +104,12 @@ async def build_group_home_view(
 	tr: Translator,
 	*,
 	reset_browser: bool = False,
+	thread_id: int | None = None,
+	thread_title: str | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
-	"""Render hierarchical Author->Repo & multi-select menu scoped exclusively to *chat_id*."""
+	"""Render hierarchical Author->Repo & multi-select menu scoped to *chat_id* (and optional forum topic)."""
 	bound_pairs = await db.get_subscriptions_for_chat(chat_id)
 	all_repos = await db.list_repositories()
-	bound_by_repo = {r.id: s for r, s in bound_pairs}
 	title_display = chat_title or str(chat_id)
 
 	state = get_browser_state(chat_id, user_id, "grpcfg")
@@ -79,6 +118,16 @@ async def build_group_home_view(
 		state.page = 0
 		state.multi_mode = False
 		state.selected_repo_ids.clear()
+	if thread_id is not None:
+		state.target_thread_id = int(thread_id)
+	if thread_title is not None:
+		state.target_thread_title = thread_title
+
+	active_tid = state.target_thread_id
+	bound_by_repo: dict[int, Subscription] = {}
+	for r, s in bound_pairs:
+		if r.id not in bound_by_repo or s.thread_id == active_tid:
+			bound_by_repo[r.id] = s
 
 	return build_connected_repos_view(
 		all_repos,
@@ -88,11 +137,11 @@ async def build_group_home_view(
 		back_cb=None,
 		single_repo_cb_fn=lambda r: (
 			f"grpcfg:sub:{bound_by_repo[r.id].id}"
-			if r.id in bound_by_repo
+			if (r.id in bound_by_repo and bound_by_repo[r.id].thread_id == active_tid)
 			else f"grpcfg:bind:{r.id}"
 		),
 		header_text=tr.t("bot.grp_settings_title", title=escape(title_display)),
-		bound_repo_ids=set(bound_by_repo.keys()),
+		bound_repo_ids={r_id for r_id, s in bound_by_repo.items() if s.thread_id == active_tid},
 	)
 
 
@@ -124,14 +173,51 @@ async def _resolve_group_sub(
 
 @group_router.message(Command("settings", "group"))
 async def cmd_group_settings(message: Message):
-	"""Open inline configuration panel for the current Telegram group."""
+	"""Open inline configuration panel for the current Telegram group (or forum topic)."""
 	tr = get_translator(await _db.get_language())
-	title = getattr(message.chat, "title", None) or str(message.chat.id)
+	title = await _remember_group_title(_db, message) or str(message.chat.id)
+	tid, ttitle = extract_topic_info(message)
 	user_id = message.from_user.id if message.from_user else 0
 	text, markup = await build_group_home_view(
-		_db, message.chat.id, user_id, title, tr, reset_browser=True,
+		_db, message.chat.id, user_id, title, tr, reset_browser=True, thread_id=tid, thread_title=ttitle,
 	)
 	await message.answer(text, reply_markup=markup)
+
+
+@group_router.message(Command("paths"))
+async def cmd_group_paths(message: Message):
+	"""View or set file path filter rules (`src/**`, `!docs/**`, `!*.lock`) for this group."""
+	tr = get_translator(await _db.get_language())
+	parts = (message.text or "").split()
+	repo, sub, rest, error = await _resolve_group_sub(_db, message.chat.id, parts, tr)
+	if error:
+		await message.answer(error)
+		return
+
+	btn = InlineKeyboardMarkup(inline_keyboard=[[
+		InlineKeyboardButton(
+			text=tr.t("bot.cfg_btn_paths", badge=""),
+			callback_data=f"grpcfg:pts:{sub.id}:0",
+		)
+	]])
+	if not rest:
+		await message.answer(
+			f"📁 <code>{escape(repo.full_name)}</code>: <code>{escape(format_rules_summary(sub.path_filter, tr.t('bot.filter_all_default')))}</code>",
+			reply_markup=btn,
+		)
+		return
+
+	tokens = split_rule_tokens(" ".join(rest), split_spaces=True)
+	serialized, err = validate_and_serialize_cli_rules(tokens)
+	if err is not None:
+		await message.answer(tr.t("bot.filter_rule_invalid", rule=escape(" ".join(rest)), error=escape(err)))
+		return
+
+	await _db.update_subscription_paths_by_id(sub.id, serialized)
+	await message.answer(
+		f"✅ <code>{escape(repo.full_name)}</code> 📁: <code>{escape(format_rules_summary(serialized, tr.t('bot.filter_all_default')))}</code>",
+		reply_markup=btn,
+	)
 
 
 @group_router.message(Command("branches"))
@@ -309,9 +395,11 @@ async def _complete_group_link(message: Message, token: str) -> None:
 		await message.answer(tr.t("bot.link_code_invalid"))
 		return
 
-	chat_title = getattr(message.chat, "title", None) or str(message.chat.id)
+	chat_title = extract_chat_label(message.chat) or str(message.chat.id)
 	chat_type = str(getattr(message.chat.type, "value", message.chat.type))
+	tid, ttitle = extract_topic_info(message)
 	await _db.upsert_linked_group(message.chat.id, chat_title, chat_type)
+	await _db.update_subscription_labels_for_chat(message.chat.id, chat_title)
 
 	bound_repo_name = ""
 	markup = InlineKeyboardMarkup(inline_keyboard=[[
@@ -320,7 +408,9 @@ async def _complete_group_link(message: Message, token: str) -> None:
 	if repo_id is not None:
 		repo = await _db.get_repository_by_id(repo_id)
 		if repo is not None:
-			sub_id = await _db.add_subscription(repo.id, message.chat.id, transport="telegram")
+			sub_id = await _db.add_subscription(
+				repo.id, message.chat.id, transport="telegram", label=chat_title, thread_id=tid, thread_title=ttitle,
+			)
 			bound_repo_name = repo.full_name
 			markup = InlineKeyboardMarkup(inline_keyboard=[[
 				InlineKeyboardButton(
@@ -353,7 +443,8 @@ async def cb_group_navigation(callback: CallbackQuery):
 	tr = get_translator(lang)
 	chat_id = msg.chat.id
 	user_id = callback.from_user.id
-	title = getattr(msg.chat, "title", None) or str(chat_id)
+	title = await _remember_group_title(_db, msg) or str(chat_id)
+	chat_titles = await _db.get_chat_titles()
 
 	if await handle_filter_callback(callback, _db, tr, prefix="grpcfg", expected_chat_id=chat_id):
 		return
@@ -381,17 +472,25 @@ async def cb_group_navigation(callback: CallbackQuery):
 				await callback.answer(tr.t("bot.batch_empty"), show_alert=True)
 				return
 			bound_pairs = await _db.get_subscriptions_for_chat(chat_id)
-			bound_by_repo = {r.id: s.id for r, s in bound_pairs}
+			active_tid = state.target_thread_id
+			bound_by_repo = {
+				r.id: s.id for r, s in bound_pairs if s.thread_id == active_tid
+			}
 			sub_ids: list[int] = []
 			for rid in sorted(state.selected_repo_ids):
 				if rid in bound_by_repo:
 					sub_ids.append(bound_by_repo[rid])
 				else:
-					sid = await _db.add_subscription(rid, chat_id, transport="telegram")
+					sid = await _db.add_subscription(
+						rid, chat_id, transport="telegram", label=title,
+						thread_id=active_tid, thread_title=state.target_thread_title,
+					)
 					sub_ids.append(sid)
 			set_batch_session(chat_id, user_id, "grpcfg", sub_ids, back_cb="grpcfg:rb:back")
 			pairs = await _db.get_subscriptions_by_ids(sub_ids)
-			text, markup = build_batch_detail_view(pairs, tr, prefix="grpcfg", back_cb="grpcfg:rb:back")
+			text, markup = build_batch_detail_view(
+				pairs, tr, prefix="grpcfg", back_cb="grpcfg:rb:back", chat_titles=chat_titles,
+			)
 			await safe_edit_message(msg, text, markup)
 			await callback.answer()
 			return
@@ -407,10 +506,16 @@ async def cb_group_navigation(callback: CallbackQuery):
 		if repo is None:
 			await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
 			return
-		sub_id = await _db.add_subscription(repo.id, chat_id, transport="telegram")
+		state = get_browser_state(chat_id, user_id, "grpcfg")
+		sub_id = await _db.add_subscription(
+			repo.id, chat_id, transport="telegram", label=title,
+			thread_id=state.target_thread_id, thread_title=state.target_thread_title,
+		)
 		pair = await _db.get_subscription_by_id(sub_id)
 		if pair is not None:
-			text, markup = build_binding_detail_view(pair[0], pair[1], tr, prefix="grpcfg")
+			text, markup = build_binding_detail_view(
+				pair[0], pair[1], tr, prefix="grpcfg", chat_titles=chat_titles,
+			)
 			await safe_edit_message(msg, text, markup)
 		await callback.answer(tr.t("bot.cfg_bound_here", id=sub_id))
 		return
@@ -421,7 +526,9 @@ async def cb_group_navigation(callback: CallbackQuery):
 		if pair is None or pair[1].transport != "telegram" or pair[1].chat_id != chat_id:
 			await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
 			return
-		text, markup = build_binding_detail_view(pair[0], pair[1], tr, prefix="grpcfg")
+		text, markup = build_binding_detail_view(
+			pair[0], pair[1], tr, prefix="grpcfg", chat_titles=chat_titles,
+		)
 		await safe_edit_message(msg, text, markup)
 		await callback.answer()
 		return
@@ -433,10 +540,12 @@ async def cb_group_navigation(callback: CallbackQuery):
 			await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
 			return
 		repo, sub = pair
+		chat_titles = await _db.get_chat_titles()
+		target_name = mask_subscription_target(sub, chat_titles=chat_titles)
 		text = tr.t(
 			"bot.cfg_del_confirm",
 			id=sub.id,
-			target=escape(title),
+			target=escape(target_name),
 			repo=escape(repo.full_name),
 		)
 		markup = InlineKeyboardMarkup(inline_keyboard=[[

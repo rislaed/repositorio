@@ -15,10 +15,12 @@ from repositorio.database import Database
 from repositorio.events import (
 	CIStatusEvent,
 	CommentEvent,
+	CommitInfo,
 	FileDiff,
 	PullRequestEvent,
 	PushEvent,
 	ReleaseEvent,
+	UserInfo,
 )
 from repositorio.github.events import parse_github_event
 from repositorio.github.hooks import verify_github_signature
@@ -324,12 +326,19 @@ def test_toml_localization_and_plurals():
 	assert ru.format_duration(154) == "2м 34с"
 	assert ru.t("cards.pr.no_conflicts") == "Без конфликтов"
 	assert en.t("cards.push.force_pushed") == "force pushed"
-	assert ru.t("cards.push.pushed") == "запушил"
-	assert ru.t("cards.push.force_pushed") == "зафорспушил"
+	assert ru.t("cards.push.pushed") == "пушнул"
+	assert ru.t("cards.push.force_pushed") == "форс-пушнул"
 	assert en.t("cards.actions.open_in_browser") == "🌐 Open"
 	assert ru.t("cards.actions.open_in_browser") == "🌐 Открыть"
 	assert ru.t("cards.comment.commented") == "прокомментировал"
-	assert ru.t("cards.release.released") == "выпустил"
+	assert ru.t("cards.release.released") == "релизнул"
+	assert ru.t("cards.release.prerelease") == "пре-релизнул"
+	assert ru.t("cards.pr.opened") == "открыл"
+	assert ru.t("cards.pr.merged") == "смержил"
+	assert ru.t("cards.pr.closed") == "закрыл"
+	assert ru.t("cards.pr.draft") == "драфтнул"
+	assert en.t("cards.release.prerelease") == "pre-released"
+	assert en.t("cards.pr.draft") == "drafted"
 	assert en.t("cards.push.summary", commits="12 commits", files="36 files") == "12 commits and 36 files changed"
 	assert ru.t("cards.push.summary", commits="12 коммитов", files="36 файлов") == "12 коммитов и 36 файлов"
 
@@ -342,7 +351,8 @@ def test_branch_svg_icons_stat_order_and_bundled_assets():
 	assert resolve_branch_pill("feat/i18n")[::2] == ("feature", "i18n")
 	assert resolve_branch_pill("bug/fix-crash")[::2] == ("bug", "fix-crash")
 	assert resolve_branch_pill("hotfix/Memory-Leak")[::2] == ("bug", "Memory-Leak")
-	assert resolve_branch_pill("old/custom")[::2] == ("branch", "old/custom")
+	assert resolve_branch_pill("old/custom")[::2] == ("archive", "custom")
+	assert resolve_branch_pill("legacy/v1")[::2] == ("archive", "v1")
 	assert resolve_branch_pill("main")[::2] == ("branch", "main")
 
 	for icon in ("archive", "wip", "feature", "bug", "branch"):
@@ -1771,4 +1781,1136 @@ async def test_multi_select_batch_edit_preview_cap_and_selective_rule_deletion(t
 		repo_browser.clear_browser_state()
 		settings_cmd.set_database(None)
 		group_cmd.set_database(None)
+		await db.close()
+
+
+async def test_telegram_link_preview_mode_and_opengraph_routes(tmp_path):
+	import aiosqlite
+	from aiohttp.test_utils import TestClient, TestServer
+	from repositorio.commands import filters_ui, group as group_cmd
+	from repositorio.events import CIStatusEvent, CommentEvent, CommitInfo, PullRequestEvent, ReleaseEvent, UserInfo
+	from repositorio.i18n import Translator
+	from repositorio.transports import PreviewStore, build_event_keyboard, build_event_og_title, build_event_url
+
+	# 1. Verify ALTER TABLE migration adds link_preview=False to existing DBs
+	legacy_path = str(tmp_path / "no_lp.db")
+	async with aiosqlite.connect(legacy_path) as raw:
+		await raw.executescript("""
+			CREATE TABLE repositories (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				platform TEXT NOT NULL,
+				full_name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+				webhook_id TEXT,
+				webhook_secret TEXT NOT NULL
+			);
+			CREATE TABLE subscriptions (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				repo_id INTEGER NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
+				transport TEXT NOT NULL DEFAULT 'telegram',
+				target TEXT NOT NULL,
+				label TEXT NOT NULL DEFAULT '',
+				events TEXT NOT NULL DEFAULT 'all',
+				branch_filter TEXT NOT NULL DEFAULT '*',
+				user_filter TEXT NOT NULL DEFAULT '*',
+				UNIQUE(repo_id, transport, target)
+			);
+			INSERT INTO repositories (id, platform, full_name, webhook_id, webhook_secret)
+			VALUES (1, 'github', 'rislaed/repositorio', '1', 'sec');
+			INSERT INTO subscriptions (id, repo_id, transport, target) VALUES (1, 1, 'telegram', '-100555');
+		""")
+		await raw.commit()
+
+	db = Database(legacy_path)
+	await db.initialize()
+	filters_ui.clear_ui_state()
+	group_cmd.set_database(db)
+
+	try:
+		subs = await db.get_subscriptions_for_repo("rislaed/repositorio")
+		assert subs[0].link_preview is False
+
+		# Toggle link_preview ON via group UI callback (`grpcfg:lp:1`)
+		grp_edits = []
+
+		class FakeGrpMsg:
+			chat = SimpleNamespace(id=-100555, type=ChatType.SUPERGROUP, title="G")
+			from_user = SimpleNamespace(id=2085149796)
+			bot = None
+
+			async def edit_text(self, text: str, reply_markup=None):
+				grp_edits.append((text, reply_markup))
+
+		class FakeGrpCb:
+			def __init__(self, data: str):
+				self.data = data
+				self.message = FakeGrpMsg()
+				self.from_user = SimpleNamespace(id=2085149796)
+				self.bot = None
+
+			async def answer(self, text: str = "", show_alert: bool = False):
+				pass
+
+		await group_cmd.cb_group_navigation(FakeGrpCb("grpcfg:lp:1"))
+		assert (await db.get_subscription_by_id(1))[1].link_preview is True
+		assert any("grpcfg:fmt:1" in (b.callback_data or "") for r in grp_edits[-1][1].inline_keyboard for b in r)
+
+		# 2. Dispatch PushEvent with single diff -> uses send_message + LinkPreviewOptions, NOT send_photo
+		sent_msgs = []
+		edited_msgs = []
+
+		class FakeBot:
+			async def send_message(self, chat_id: int, text: str, link_preview_options=None, reply_markup=None):
+				sent_msgs.append((chat_id, text, link_preview_options, reply_markup))
+				return SimpleNamespace(message_id=321)
+
+			async def edit_message_text(self, chat_id: int, message_id: int, text: str, link_preview_options=None, reply_markup=None):
+				edited_msgs.append((chat_id, message_id, text, link_preview_options, reply_markup))
+
+		store = PreviewStore(base_url="https://repositorio.inner-core.org")
+		diff_ctrl = SingleDiffController(auto_collapse_seconds=0.08, preview_store=store)
+		dispatcher = NotificationDispatcher(
+			db=db,
+			avatar_cache=AvatarCache(),
+			transports={"telegram": TelegramTransport(FakeBot(), diff_controller=diff_ctrl, preview_store=store)},
+		)
+
+		ev = PushEvent(
+			repository="rislaed/repositorio",
+			platform="github",
+			branch="main",
+			forced=False,
+			before_sha="1111111",
+			after_sha="2222222",
+			sender=UserInfo("rislaed", "RislaeD", ""),
+			commits=[
+				CommitInfo(
+					sha="2222222",
+					message="feat: link preview",
+					author=UserInfo("rislaed", "RislaeD", ""),
+					files=[FileDiff(path="app.py", additions=1, deletions=0, patch="@@ -1 +1 @@\n+x")],
+				)
+			],
+		)
+		receipts = await dispatcher.dispatch(ev)
+		assert len(receipts) == 1
+		assert receipts[0].link_preview is True
+		assert len(sent_msgs) == 1
+
+		chat_id, text, lp_opts, markup = sent_msgs[0]
+		assert chat_id == -100555
+		assert "&#8288;" in text
+		assert lp_opts.prefer_large_media is True
+		assert lp_opts.show_above_text is True
+		assert lp_opts.url.startswith("https://repositorio.inner-core.org/p/")
+		assert markup.inline_keyboard[0][-1].callback_data == DIFF_TOGGLE_CALLBACK_DATA
+		primary_url = build_event_url(ev)
+		assert primary_url == "https://github.com/rislaed/repositorio/commit/2222222"
+		normal_markup = build_event_keyboard(ev, Translator("en"))
+		assert any(b.url == primary_url for r in normal_markup.inline_keyboard for b in r)
+		assert not any(b.url == primary_url for r in markup.inline_keyboard for b in r)
+
+		token = lp_opts.url.rsplit("/p/", 1)[1]
+
+		# 3. Single-diff toggle in link_preview mode edits message text with fresh preview URL
+		fake_bot = FakeBot()
+		assert await diff_ctrl.toggle(fake_bot, -100555, 321) is True
+		assert len(edited_msgs) == 1
+		assert edited_msgs[0][3].url != lp_opts.url
+		await asyncio.sleep(0.14)
+		assert len(edited_msgs) == 2
+
+		# 4. Verify OpenGraph HTML for crawlers, 302 redirect for browsers, and PNG HTTP endpoints
+		app = create_webhook_app(db, dispatcher, preview_store=store)
+		async with TestClient(TestServer(app)) as client:
+			og_resp = await client.get(f"/p/{token}", headers={"User-Agent": "TelegramBot (like TwitterBot)"})
+			assert og_resp.status == 200
+			og_html = await og_resp.text()
+			assert f"https://repositorio.inner-core.org/p/{token}.png" in og_html
+			assert 'property="og:image"' in og_html
+			assert '<meta property="og:title" content="feat: link preview (2222222)"' in og_html
+			assert "<title>feat: link preview (2222222)</title>" in og_html
+			assert 'name="twitter:card" content="summary_large_image"' in og_html
+
+			browser_resp = await client.get(
+				f"/p/{token}",
+				headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+				allow_redirects=False,
+			)
+			assert browser_resp.status == 302
+			assert browser_resp.headers["Location"] == primary_url
+
+			png_resp = await client.get(f"/p/{token}.png")
+			assert png_resp.status == 200
+			assert png_resp.content_type == "image/png"
+			assert (await png_resp.read()).startswith(b"\x89PNG\r\n\x1a\n")
+
+			missing_resp = await client.get("/p/does-not-exist")
+			assert missing_resp.status == 404
+
+		# 5. Verify native GitHub/GitLab-style og:title formatting across event types
+		tr_ru = Translator("ru")
+		tr_en = Translator("en")
+		long_commit = PushEvent(
+			repository="rislaed/repositorio",
+			platform="github",
+			branch="main",
+			forced=False,
+			before_sha="11111111",
+			after_sha="bec851171234",
+			sender=UserInfo("rislaed", "RislaeD", ""),
+			commits=[
+				CommitInfo(
+					sha="bec851171234",
+					message="Default block sources are no longer rebuilt from the old level when leaving a world cleanly",
+					author=UserInfo("rislaed", "RislaeD", ""),
+				)
+			],
+		)
+		assert build_event_og_title(long_commit, tr_ru).endswith("... (bec85117)")
+
+		multi_push = PushEvent(
+			repository="rislaed/repositorio",
+			platform="github",
+			branch="main",
+			forced=False,
+			before_sha="11111111",
+			after_sha="22222222",
+			sender=UserInfo("rislaed", "RislaeD", ""),
+			commits=[
+				CommitInfo(sha="aaaa1111", message="first fix", author=UserInfo("rislaed", "RislaeD", "")),
+				CommitInfo(sha="bbbb2222", message="second fix", author=UserInfo("rislaed", "RislaeD", "")),
+			],
+		)
+		assert build_event_og_title(multi_push, tr_ru) == f"{tr_ru.plural('commit', 2)} (main): first fix (22222222)"
+
+		pr_ev = PullRequestEvent(
+			repository="rislaed/repositorio",
+			platform="github",
+			action="opened",
+			number=140,
+			title="Fix link preview header",
+			author=UserInfo("rislaed", "RislaeD", ""),
+			source_branch="feat",
+			target_branch="main",
+			url="https://github.com/rislaed/repositorio/pull/140",
+		)
+		assert build_event_og_title(pr_ev, tr_en) == "Fix link preview header (#140)"
+
+		comment_ev = CommentEvent(
+			repository="rislaed/repositorio",
+			platform="github",
+			context_type="pull_request",
+			context_ref="140",
+			context_branch="main",
+			author=UserInfo("rislaed", "RislaeD", ""),
+			body="looks clean",
+			url="https://github.com/rislaed/repositorio/pull/140#issuecomment-1",
+		)
+		assert build_event_og_title(comment_ev, tr_en) == "@rislaed: looks clean (#140)"
+
+		rel_ev = ReleaseEvent(
+			repository="rislaed/repositorio",
+			platform="github",
+			tag="v1.2.0",
+			name="Spring Release",
+			author=UserInfo("rislaed", "RislaeD", ""),
+			body="",
+			url="https://github.com/rislaed/repositorio/releases/tag/v1.2.0",
+		)
+		assert build_event_og_title(rel_ev, tr_en) == "Spring Release (v1.2.0)"
+
+		ci_ev = CIStatusEvent(
+			repository="rislaed/repositorio",
+			platform="github",
+			context_type="commit",
+			context_ref="22222222",
+			branch="main",
+			status="success",
+			pipeline_name="CI",
+			url="https://github.com/rislaed/repositorio/actions/runs/1",
+		)
+		assert build_event_og_title(ci_ev, tr_ru) == f"{tr_ru.t('cards.ci.passed')}: CI (main)"
+
+		await dispatcher.close()
+	finally:
+		filters_ui.clear_ui_state()
+		group_cmd.set_database(None)
+		await db.close()
+
+
+async def test_scoped_proxy_configuration(monkeypatch):
+	import aiogram.client.session.aiohttp as aiohttp_session_mod
+	from repositorio import bot as bot_mod
+	from repositorio.database import Subscription
+	from repositorio.events import CommitInfo, UserInfo
+
+	class FakeProxySession:
+		def __init__(self, proxy=None):
+			self.proxy = proxy
+
+		async def close(self):
+			pass
+
+	monkeypatch.setattr(aiohttp_session_mod, "AiohttpSession", FakeProxySession)
+	monkeypatch.setattr(bot_mod, "TELEGRAM_BOT_TOKEN", "123456:TESTTOKEN")
+	monkeypatch.setattr(bot_mod, "TELEGRAM_PROXY", "http://127.0.0.1:10809")
+
+	proxied_bot = bot_mod.create_bot()
+	try:
+		assert isinstance(proxied_bot.session, FakeProxySession)
+		assert proxied_bot.session.proxy == "http://127.0.0.1:10809"
+	finally:
+		await proxied_bot.session.close()
+
+	monkeypatch.setattr(bot_mod, "TELEGRAM_PROXY", "")
+	direct_bot = bot_mod.create_bot()
+	try:
+		assert direct_bot.session.proxy is None
+	finally:
+		await direct_bot.session.close()
+
+	# DiscordTransport forwards scoped HTTP proxy to aiohttp session.request
+	seen_kwargs = []
+
+	class FakeSession:
+		def request(self, method: str, url: str, **kwargs):
+			seen_kwargs.append((method, url, kwargs))
+
+			class _Resp:
+				status = 200
+				headers = {}
+
+				async def json(self):
+					return {"id": "123"}
+
+				async def text(self):
+					return ""
+
+				async def __aenter__(self):
+					return self
+
+				async def __aexit__(self, *args):
+					return False
+
+			return _Resp()
+
+	dc = DiscordTransport(session=FakeSession(), proxy="http://127.0.0.1:10809")
+	sub = Subscription(
+		id=1, repo_id=1, transport="discord",
+		target="https://discord.com/api/webhooks/111222/secret",
+		label="", events='["push"]', branch_filter="*",
+	)
+	ev = PushEvent(
+		repository="rislaed/repositorio",
+		platform="github",
+		branch="main",
+		forced=False,
+		before_sha="111",
+		after_sha="222",
+		sender=UserInfo("rislaed", "RislaeD", ""),
+		commits=[CommitInfo(sha="222", message="t", author=UserInfo("rislaed", "RislaeD", ""))],
+	)
+	receipt = await dc.send_photo(sub, b"\x89PNG\r\n\x1a\np", ev, {}, get_translator("en"), 1)
+	assert receipt is not None
+	assert seen_kwargs[0][2]["proxy"] == "http://127.0.0.1:10809"
+
+
+async def test_manual_webhook_setup_and_api_fallback(monkeypatch, tmp_path):
+	from repositorio.commands import repos as repos_cmd, settings as settings_cmd
+
+	db = Database(str(tmp_path / "manual.db"))
+	await db.initialize()
+	repos_cmd.set_database(db)
+	settings_cmd.set_database(db)
+
+	sent_msgs = []
+	edited_msgs = []
+
+	class FakeMsg:
+		def __init__(self, text: str, chat_id: int = 2085149796):
+			self.text = text
+			self.chat = SimpleNamespace(id=chat_id, type="private")
+			self.from_user = SimpleNamespace(id=2085149796)
+			self.bot = None
+
+		async def answer(self, text: str, reply_markup=None):
+			sent_msgs.append((text, reply_markup))
+
+		async def edit_text(self, text: str, reply_markup=None):
+			edited_msgs.append((text, reply_markup))
+
+	class FakeCb:
+		def __init__(self, data: str):
+			self.data = data
+			self.message = FakeMsg("")
+			self.from_user = SimpleNamespace(id=2085149796)
+			self.bot = None
+			self.answers = []
+
+		async def answer(self, text: str = "", show_alert: bool = False):
+			self.answers.append((text, show_alert))
+
+	try:
+		# 1. Explicit manual mode via /add
+		await repos_cmd.cmd_add(FakeMsg("/add github rislaed/private-repo manual"))
+		repo = await db.get_repository_by_platform("github", "rislaed/private-repo")
+		assert repo is not None
+		assert repo.webhook_id == "manual"
+		assert len(sent_msgs) == 1
+		assert repo.webhook_secret in sent_msgs[0][0]
+		assert "https://repositorio.inner-core.org/github/hook" in sent_msgs[0][0]
+		assert "application/json" in sent_msgs[0][0]
+
+		# 2. Failed auto webhook offers manual fallback button -> works end to end
+		from dataclasses import replace
+		from repositorio import platforms as platforms_mod
+		gl_adapter = platforms_mod.PLATFORMS["gitlab"]
+
+		def _boom(*_args):
+			raise RuntimeError("403 Forbidden")
+
+		monkeypatch.setitem(platforms_mod.PLATFORMS, "gitlab", replace(gl_adapter, create_webhook_sync=_boom))
+		await repos_cmd.cmd_add(FakeMsg("/add gitlab my-group"))
+		assert len(sent_msgs) == 2
+		assert sent_msgs[1][1].inline_keyboard[0][0].callback_data == "cfg:manual:fallback"
+
+		cb = FakeCb("cfg:manual:fallback")
+		await settings_cmd.cb_settings_navigation(cb)
+		gl_org = await db.get_repository_by_platform("gitlab", "my-group/*")
+		assert gl_org is not None
+		assert gl_org.webhook_id == "manual"
+		assert gl_org.webhook_secret in edited_msgs[-1][0]
+		assert "https://repositorio.inner-core.org/gitlab/hook" in edited_msgs[-1][0]
+
+		# 3. hookinfo button on repo details renders instructions without error
+		await settings_cmd.cb_settings_navigation(FakeCb(f"cfg:hookinfo:{repo.id}"))
+		assert repo.webhook_secret in edited_msgs[-1][0]
+
+		# 4. /remove on manual repo succeeds without touching API delete_webhook
+		await repos_cmd.cmd_remove(FakeMsg("/remove github rislaed/private-repo"))
+		assert await db.get_repository_by_platform("github", "rislaed/private-repo") is None
+	finally:
+		repos_cmd.set_database(None)
+		settings_cmd.set_database(None)
+		await db.close()
+
+
+async def test_org_wildcard_and_multiplatform_schema_migration(tmp_path):
+	import aiosqlite
+	from aiohttp.test_utils import TestClient, TestServer
+	import hashlib, hmac, json
+
+	legacy_path = str(tmp_path / "legacy_unique.db")
+	async with aiosqlite.connect(legacy_path) as raw:
+		await raw.executescript("""
+			CREATE TABLE repositories (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				platform TEXT NOT NULL,
+				full_name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+				webhook_id TEXT,
+				webhook_secret TEXT NOT NULL,
+				created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+			);
+			CREATE TABLE subscriptions (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				repo_id INTEGER NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
+				transport TEXT NOT NULL DEFAULT 'telegram',
+				target TEXT NOT NULL,
+				label TEXT NOT NULL DEFAULT '',
+				events TEXT NOT NULL DEFAULT 'all',
+				branch_filter TEXT NOT NULL DEFAULT '*',
+				user_filter TEXT NOT NULL DEFAULT '*',
+				link_preview INTEGER NOT NULL DEFAULT 0
+			);
+			INSERT INTO repositories (id, platform, full_name, webhook_id, webhook_secret)
+			VALUES (1, 'github', 'rislaed/mirror', '11', 'gh-sec');
+		""")
+		await raw.commit()
+
+	db = Database(legacy_path)
+	await db.initialize()
+	try:
+		# Same full_name on gitlab must now succeed after schema migration!
+		gl_id = await db.add_repository("gitlab", "rislaed/mirror", "manual", "gl-sec")
+		assert gl_id > 1
+		assert (await db.get_repository_by_platform("github", "rislaed/mirror")).webhook_secret == "gh-sec"
+		assert (await db.get_repository_by_platform("gitlab", "rislaed/mirror")).webhook_secret == "gl-sec"
+
+		# Organization wildcard (`inner-core/*`) verifies webhook & dispatches for any child repo
+		org_id = await db.add_repository("github", "inner-core/*", "manual", "org-secret")
+		await db.add_subscription(org_id, -100777, events="all")
+
+		sent = []
+
+		class FakeBot:
+			async def send_photo(self, chat_id: int, photo, reply_markup=None):
+				sent.append(chat_id)
+				return SimpleNamespace(message_id=900)
+
+		dispatcher = NotificationDispatcher(db=db, avatar_cache=AvatarCache(), transports={"telegram": TelegramTransport(FakeBot(), db=db)})
+		app = create_webhook_app(db, dispatcher)
+
+		payload = {
+			"ref": "refs/heads/main",
+			"before": "111111111111",
+			"after": "222222222222",
+			"repository": {"full_name": "inner-core/new-child-repo"},
+			"sender": {"login": "rislaed", "avatar_url": ""},
+			"commits": [
+				{
+					"id": "222222222222",
+					"message": "feat: org webhook routing",
+					"author": {"name": "RislaeD", "username": "rislaed"},
+					"added": ["README.md"],
+					"modified": [],
+					"removed": [],
+				}
+			],
+		}
+		body = json.dumps(payload).encode("utf-8")
+		sig = "sha256=" + hmac.new(b"org-secret", body, hashlib.sha256).hexdigest()
+
+		async with TestClient(TestServer(app)) as client:
+			resp = await client.post(
+				"/github/hook",
+				data=body,
+				headers={
+					"X-GitHub-Event": "push",
+					"X-GitHub-Delivery": "deliv-org-1",
+					"X-Hub-Signature-256": sig,
+				},
+			)
+			assert resp.status == 200
+		assert sent == [-100777]
+		await dispatcher.close()
+	finally:
+		await db.close()
+
+
+async def test_persistent_diff_toggle_across_restarts_and_reply_threading(tmp_path):
+	from aiogram.exceptions import TelegramBadRequest
+	from repositorio.events import CommitInfo, FileDiff, UserInfo
+	from repositorio.transports import PreviewStore, SingleDiffController
+
+	db = Database(str(tmp_path / "persist.db"))
+	await db.initialize()
+	try:
+		repo_id = await db.add_repository("gitlab", "zheka2304/innercore-1.16", "manual", "sec")
+		await db.add_subscription(repo_id, -100888, events="all")
+
+		sent_photos = []
+		edited_media = []
+
+		class FakeBot:
+			async def send_photo(self, chat_id: int, photo, reply_markup=None, **kwargs):
+				msg_id = 500 + len(sent_photos)
+				sent_photos.append((chat_id, msg_id, kwargs.get("reply_to_message_id")))
+				return SimpleNamespace(message_id=msg_id)
+
+			async def edit_message_media(self, chat_id: int, message_id: int, media, reply_markup=None):
+				edited_media.append((chat_id, message_id, media))
+
+		store = PreviewStore(db=db)
+		ctrl1 = SingleDiffController(auto_collapse_seconds=0.05, preview_store=store, db=db)
+		tg = TelegramTransport(FakeBot(), diff_controller=ctrl1, preview_store=store, db=db)
+		dispatcher = NotificationDispatcher(db=db, avatar_cache=AvatarCache(), transports={"telegram": tg})
+
+		# 1. Push single commit -> saved in diff_cards + sent_messages
+		push_ev = PushEvent(
+			repository="zheka2304/innercore-1.16",
+			platform="gitlab",
+			branch="master",
+			forced=False,
+			before_sha="aaaa111122223333",
+			after_sha="1202654f99998888",
+			sender=UserInfo("rislaed", "RislaeD", ""),
+			commits=[
+				CommitInfo(
+					sha="1202654f99998888",
+					message="InnerCorePacket destructors fix",
+					author=UserInfo("rislaed", "RislaeD", ""),
+					files=[FileDiff(path="src/Packet.cpp", additions=1, deletions=1, patch="@@ -1 +1 @@\n-bad\n+good")],
+				)
+			],
+		)
+		receipts = await dispatcher.dispatch(push_ev)
+		assert len(receipts) == 1
+		commit_msg_id = receipts[0].message_id
+
+		# 2. Simulate full bot restart with brand-new SingleDiffController -> diff STILL toggles!
+		ctrl2 = SingleDiffController(auto_collapse_seconds=0.05, preview_store=PreviewStore(db=db), db=db)
+		assert await ctrl2.toggle(FakeBot(), -100888, commit_msg_id) is True
+		assert len(edited_media) == 1
+		await asyncio.sleep(0.08)
+		assert len(edited_media) == 2
+		await ctrl2.close()
+
+		# 3. GitLab Note Hook on same commit replies directly to the commit message in Telegram!
+		comment_ev = parse_gitlab_event("Note Hook", {
+			"project": {"path_with_namespace": "zheka2304/innercore-1.16"},
+			"user": {"username": "rislaed", "name": "RislaeD", "avatar_url": ""},
+			"object_attributes": {
+				"id": 7788,
+				"noteable_type": "Commit",
+				"commit_id": "1202654f99998888",
+				"note": "вы расстроили деда :<",
+				"url": "https://gitlab.com/zheka2304/innercore-1.16/-/commit/1202654f99998888#note_7788",
+			},
+			"commit": {
+				"id": "1202654f99998888",
+				"title": "InnerCorePacket destructors fix",
+				"message": "InnerCorePacket destructors fix",
+			},
+		})
+		assert comment_ev.context_title == "InnerCorePacket destructors fix"
+		assert comment_ev.comment_id == "7788"
+
+		await dispatcher.dispatch(comment_ev)
+		assert sent_photos[-1][2] == commit_msg_id
+
+		# 3b. CommentEvent without context_title/branch hydrates both from sent_messages recorded by PushEvent!
+		bare_comment = CommentEvent(
+			repository="zheka2304/innercore-1.16",
+			platform="gitlab",
+			context_type="commit",
+			context_ref="1202654f99998888",
+			context_branch="",
+			body="offline test",
+			author=UserInfo("rislaed", "RislaeD", ""),
+		)
+		await dispatcher.dispatch(bare_comment)
+		assert bare_comment.context_title == "InnerCorePacket destructors fix"
+		assert bare_comment.context_branch == "master"
+
+		# 4. Deleted target fallback: if TelegramBadRequest happens with reply_to_message_id, retries cleanly!
+		class DeletedReplyBot(FakeBot):
+			async def send_photo(self, chat_id: int, photo, reply_markup=None, **kwargs):
+				if kwargs.get("reply_to_message_id") is not None:
+					raise TelegramBadRequest(method="sendPhoto", message="Bad Request: message to be replied not found")
+				return await super().send_photo(chat_id, photo, reply_markup=reply_markup, **kwargs)
+
+		tg2 = TelegramTransport(DeletedReplyBot(), db=db)
+		dispatcher2 = NotificationDispatcher(db=db, avatar_cache=AvatarCache(), transports={"telegram": tg2})
+		r_fallback = await dispatcher2.dispatch(comment_ev)
+		assert len(r_fallback) == 1
+		await dispatcher2.close()
+		await dispatcher.close()
+	finally:
+		await db.close()
+
+
+
+@pytest.mark.asyncio
+async def test_forum_topics_delivery_modes_and_chat_titles(tmp_path):
+	"""Multiple forum topics per chat/repo, chat_titles naming, and 4 delivery formats."""
+	import io
+	from PIL import Image
+	from repositorio.transports import png_to_webp_sticker
+
+	db = Database(tmp_path / "topics_and_formats.db")
+	await db.initialize()
+	try:
+		repo_id = await db.add_repository("github", "rislaed/app", "hook_t1", "sec_t1")
+		sub_photo = await db.add_subscription(
+			repo_id, -100555, events="all", transport="telegram",
+			thread_id=101, thread_title="Releases", label="Dev Supergroup",
+			delivery_mode="photo", show_diff=False, show_buttons=False,
+		)
+		sub_sticker = await db.add_subscription(
+			repo_id, -100555, events="all", transport="telegram",
+			thread_id=202, thread_title="Commits", label="Dev Supergroup",
+			delivery_mode="sticker",
+		)
+		sub_text = await db.add_subscription(
+			repo_id, -100556, events="all", transport="telegram",
+			label="Text Logs", delivery_mode="text",
+		)
+		sub_preview = await db.add_subscription(
+			repo_id, -100557, events="all", transport="telegram",
+			label="Link Chat", delivery_mode="link_preview",
+		)
+		assert len({sub_photo, sub_sticker, sub_text, sub_preview}) == 4
+
+		titles = await db.get_chat_titles()
+		assert titles[-100555] == "Dev Supergroup"
+		_, s_photo = await db.get_subscription_by_id(sub_photo)
+		masked = mask_subscription_target(s_photo, titles)
+		assert "Dev Supergroup" in masked
+		assert "#Releases" in masked
+
+		sent_calls: list[tuple[str, dict]] = []
+
+		class MultiFormatBot:
+			def __init__(self):
+				self._seq = 500
+
+			async def send_photo(self, chat_id: int, photo, **kwargs):
+				self._seq += 1
+				sent_calls.append(("photo", {"chat_id": chat_id, **kwargs}))
+				return SimpleNamespace(message_id=self._seq)
+
+			async def send_sticker(self, chat_id: int, sticker, **kwargs):
+				self._seq += 1
+				raw = sticker.data if hasattr(sticker, "data") else b""
+				sent_calls.append(("sticker", {"chat_id": chat_id, "bytes": raw, **kwargs}))
+				return SimpleNamespace(message_id=self._seq)
+
+			async def send_message(self, chat_id: int, text: str, **kwargs):
+				self._seq += 1
+				sent_calls.append(("text", {"chat_id": chat_id, "text": text, **kwargs}))
+				return SimpleNamespace(message_id=self._seq)
+
+		push_ev = PushEvent(
+			repository="rislaed/app",
+			platform="github",
+			branch="main",
+			forced=False,
+			before_sha="11112222",
+			after_sha="33334444",
+			sender=UserInfo("rislaed", "RislaeD", ""),
+			commits=[
+				CommitInfo(
+					sha="3333444455556666",
+					message="feat: topic routing",
+					author=UserInfo("rislaed", "RislaeD", ""),
+					files=[FileDiff(path="src/main.py", additions=2, deletions=0, patch="@@ -1 +1 @@\n-a\n+b")],
+				)
+			],
+		)
+		tg = TelegramTransport(MultiFormatBot(), db=db)
+		dispatcher = NotificationDispatcher(db=db, avatar_cache=AvatarCache(), transports={"telegram": tg})
+		receipts = await dispatcher.dispatch(push_ev)
+		await dispatcher.close()
+		assert len(receipts) == 4
+
+		by_kind = {kind: payload for kind, payload in sent_calls}
+		assert by_kind["photo"]["message_thread_id"] == 101
+		assert by_kind["photo"].get("reply_markup") is None  # show_buttons=False
+
+		assert by_kind["sticker"]["message_thread_id"] == 202
+		webp_raw = by_kind["sticker"]["bytes"]
+		assert webp_raw[:4] == b"RIFF" and b"WEBP" in webp_raw[:16]
+		img = Image.open(io.BytesIO(webp_raw))
+		assert max(img.size) <= 512
+
+		text_call = next(p for k, p in sent_calls if k == "text" and p["chat_id"] == -100556)
+		assert "<b>rislaed/app</b>" in text_call["text"]
+
+		preview_call = next(p for k, p in sent_calls if k == "text" and p["chat_id"] == -100557)
+		assert preview_call.get("link_preview_options") is not None
+
+		# Verify png_to_webp_sticker helper scales larger PNG cleanly
+		big = Image.new("RGBA", (1200, 400), (10, 20, 30, 255))
+		buf = io.BytesIO()
+		big.save(buf, format="PNG")
+		scaled_webp = png_to_webp_sticker(buf.getvalue())
+		scaled_img = Image.open(io.BytesIO(scaled_webp))
+		assert max(scaled_img.size) == 512
+	finally:
+		await db.close()
+
+
+@pytest.mark.asyncio
+async def test_path_filter_layer_and_cli_paths(tmp_path):
+	"""Path globs (** / !docs/** / !*.lock) filter push events and update via /paths."""
+	from repositorio.commands import branches as branches_cmd
+	from repositorio.filters import evaluate_path_filters
+
+	assert evaluate_path_filters("src/core/**", ["src/core/engine/tick.py"]) is True
+	assert evaluate_path_filters("src/core/**", ["README.md", "docs/intro.md"]) is False
+	assert evaluate_path_filters(
+		json.dumps(["*", "!docs/**", "!*.lock", "!locales/**"]),
+		["docs/guide.md", "uv.lock", "locales/ru.toml"],
+	) is False
+	assert evaluate_path_filters(
+		json.dumps(["*", "!docs/**", "!*.lock", "!locales/**"]),
+		["docs/guide.md", "src/bot.py"],
+	) is True
+
+	db = Database(tmp_path / "path_filters.db")
+	await db.initialize()
+	old_db = branches_cmd._db
+	branches_cmd.set_database(db)
+	try:
+		repo_id = await db.add_repository("github", "org/mono", "h_p", "s_p")
+		sub_id = await db.add_subscription(repo_id, -100999, events="all", transport="telegram")
+
+		replies: list[str] = []
+
+		class FakeMsg:
+			def __init__(self, text: str):
+				self.text = text
+				self.chat = SimpleNamespace(id=-100999)
+
+			async def answer(self, text: str, reply_markup=None):
+				replies.append(text)
+
+		await branches_cmd.cmd_paths(FakeMsg(f"/paths #{sub_id} src/core/** !docs/**"))
+		_, updated_sub = await db.get_subscription_by_id(sub_id)
+		assert json.loads(updated_sub.path_filter) == ["src/core/**", "!docs/**"]
+		assert replies and "src/core/**" in replies[-1]
+
+		sent: list[int] = []
+
+		class DummyBot:
+			async def send_photo(self, chat_id: int, photo, **kwargs):
+				sent.append(chat_id)
+				return SimpleNamespace(message_id=1)
+
+		dispatcher = NotificationDispatcher(
+			db=db,
+			avatar_cache=AvatarCache(),
+			transports={"telegram": TelegramTransport(DummyBot(), db=db)},
+		)
+		docs_push = PushEvent(
+			repository="org/mono",
+			platform="github",
+			branch="main",
+			forced=False,
+			before_sha="1111",
+			after_sha="2222",
+			sender=UserInfo("alice", "Alice", ""),
+			commits=[CommitInfo(sha="2222", message="docs", author=UserInfo("alice", "Alice", ""), files=[FileDiff(path="docs/a.md")])],
+		)
+		core_push = PushEvent(
+			repository="org/mono",
+			platform="github",
+			branch="main",
+			forced=False,
+			before_sha="2222",
+			after_sha="3333",
+			sender=UserInfo("alice", "Alice", ""),
+			commits=[CommitInfo(sha="3333", message="core", author=UserInfo("alice", "Alice", ""), files=[FileDiff(path="src/core/x.py")])],
+		)
+		await dispatcher.dispatch(docs_push)
+		assert sent == []
+		await dispatcher.dispatch(core_push)
+		assert sent == [-100999]
+		await dispatcher.close()
+	finally:
+		branches_cmd.set_database(old_db)
+		await db.close()
+
+
+@pytest.mark.asyncio
+async def test_smart_silent_mode_and_user_mappings(tmp_path):
+	"""Smart disable_notification + git_login -> @telegram pings on reviewers/@mentions/CI fail."""
+	from repositorio.commands import settings as settings_cmd
+
+	db = Database(tmp_path / "smart_pings.db")
+	await db.initialize()
+	old_db = settings_cmd._db
+	settings_cmd.set_database(db)
+	try:
+		repo_id = await db.add_repository("github", "team/core", "h_s", "s_s")
+		await db.add_subscription(
+			repo_id, -100777, events="all", transport="telegram", silent_mode="smart",
+		)
+
+		tr = get_translator("ru")
+		out = await settings_cmd._apply_usermap_tokens(db, tr, ["alice", "alice_tg", "bob", "@bob_tg"])
+		assert len(out) == 2
+		assert len(await db.list_user_mappings()) == 2
+
+		sent: list[dict] = []
+
+		class PingBot:
+			def __init__(self):
+				self._seq = 10
+
+			async def send_photo(self, chat_id: int, photo, **kwargs):
+				self._seq += 1
+				sent.append({"chat_id": chat_id, **kwargs})
+				return SimpleNamespace(message_id=self._seq)
+
+		dispatcher = NotificationDispatcher(
+			db=db,
+			avatar_cache=AvatarCache(),
+			transports={"telegram": TelegramTransport(PingBot(), db=db)},
+		)
+
+		# 1. Normal feature push -> silent (True), no caption ping
+		await dispatcher.dispatch(PushEvent(
+			repository="team/core",
+			platform="github",
+			branch="feat/ui",
+			forced=False,
+			before_sha="111",
+			after_sha="222",
+			sender=UserInfo("dev", "Dev", ""),
+			commits=[CommitInfo(sha="222", message="wip", author=UserInfo("dev", "Dev", ""))],
+		))
+		assert sent[-1]["disable_notification"] is True
+		assert sent[-1].get("caption") is None
+
+		# 2. PR review requested for mapped login `alice` -> @alice_tg ping & loud (False)
+		await dispatcher.dispatch(PullRequestEvent(
+			repository="team/core",
+			platform="github",
+			action="review_requested",
+			number=42,
+			title="Review me",
+			source_branch="feat/ui",
+			target_branch="main",
+			author=UserInfo("dev", "Dev", ""),
+			draft=True,
+			requested_reviewers=["alice"],
+		))
+		assert not sent[-1].get("disable_notification")
+		assert "@alice_tg" in sent[-1]["caption"]
+
+		# 3. CI failure in main triggered by `bob` -> @bob_tg ping & loud (False)
+		await dispatcher.dispatch(CIStatusEvent(
+			repository="team/core",
+			platform="github",
+			context_type="commit",
+			context_ref="deadbeef1111",
+			branch="main",
+			status="failure",
+			pipeline_name="Tests",
+			trigger_actor="bob",
+		))
+		assert not sent[-1].get("disable_notification")
+		assert "@bob_tg" in sent[-1]["caption"]
+
+		# 4. Comment mentioning @alice -> @alice_tg ping & loud
+		await dispatcher.dispatch(CommentEvent(
+			repository="team/core",
+			platform="github",
+			context_type="commit",
+			context_ref="deadbeef1111",
+			context_branch="main",
+			body="cc @alice check this",
+			author=UserInfo("dev", "Dev", ""),
+		))
+		assert not sent[-1].get("disable_notification")
+		assert "@alice_tg" in sent[-1]["caption"]
+
+		await dispatcher.close()
+	finally:
+		settings_cmd.set_database(old_db)
+		await db.close()
+
+
+@pytest.mark.asyncio
+async def test_diff_pager_pin_dry_run_and_last_webhook(tmp_path):
+	"""Multi-file diff pager (prev/next), pin cancel auto-collapse, last_webhook_at & cfg:test."""
+	from repositorio.commands import settings as settings_cmd
+	from repositorio.transports import (
+		DIFF_NEXT_CALLBACK_DATA,
+		DIFF_PIN_CALLBACK_DATA,
+		DIFF_PREV_CALLBACK_DATA,
+		PreviewStore,
+	)
+
+	db = Database(tmp_path / "pager_and_dryrun.db")
+	await db.initialize()
+	old_db, old_disp = settings_cmd._db, settings_cmd._dispatcher
+	try:
+		repo_id = await db.add_repository("github", "rislaed/pager", "h_pg", "s_pg")
+		await db.add_subscription(repo_id, -100333, events="all", transport="telegram")
+		await db.touch_repository_webhook(repo_id)
+		repo = await db.get_repository_by_id(repo_id)
+		assert repo.last_webhook_at is not None
+
+		edits: list[dict] = []
+		sent_photos: list[int] = []
+
+		class PagerBot:
+			def __init__(self):
+				self._seq = 800
+
+			async def send_photo(self, chat_id: int, photo, reply_markup=None, **kwargs):
+				self._seq += 1
+				sent_photos.append(self._seq)
+				return SimpleNamespace(message_id=self._seq)
+
+			async def edit_message_media(self, chat_id: int, message_id: int, media, reply_markup=None):
+				edits.append({"chat_id": chat_id, "message_id": message_id, "reply_markup": reply_markup})
+
+			async def edit_message_reply_markup(self, chat_id: int, message_id: int, reply_markup=None):
+				edits.append({"chat_id": chat_id, "message_id": message_id, "reply_markup": reply_markup})
+
+		store = PreviewStore(db=db)
+		ctrl = SingleDiffController(auto_collapse_seconds=0.05, preview_store=store, db=db)
+		bot = PagerBot()
+		tg = TelegramTransport(bot, diff_controller=ctrl, preview_store=store, db=db)
+		dispatcher = NotificationDispatcher(db=db, avatar_cache=AvatarCache(), transports={"telegram": tg})
+
+		# View detail includes timestamp and test delivery button
+		text, markup = await settings_cmd.build_repo_detail_view(db, repo, get_translator("ru"))
+		assert "Последний вебхук" in text
+		cb_datas = [b.callback_data for row in markup.inline_keyboard for b in row]
+		assert f"cfg:test:{repo_id}" in cb_datas
+
+		# Dry-run test delivery callback
+		settings_cmd.set_database(db)
+		settings_cmd.set_dispatcher(dispatcher)
+		answers: list[str] = []
+
+		class FakeCb:
+			data = f"cfg:test:{repo_id}"
+			message = None
+			from_user = SimpleNamespace(id=1)
+
+			async def answer(self, text: str = "", show_alert: bool = False):
+				answers.append(text)
+
+		await settings_cmd._handle_test_delivery_callback(FakeCb(), ["cfg", "test", str(repo_id)], get_translator("ru"))
+		assert len(sent_photos) == 1
+		assert "1" in answers[-1]
+
+		# Multi-file push for pager + pin test
+		multi_push = PushEvent(
+			repository="rislaed/pager",
+			platform="github",
+			branch="main",
+			forced=False,
+			before_sha="111",
+			after_sha="999",
+			sender=UserInfo("rislaed", "RislaeD", ""),
+			commits=[
+				CommitInfo(
+					sha="999988887777",
+					message="two files changed",
+					author=UserInfo("rislaed", "RislaeD", ""),
+					files=[
+						FileDiff(path="a.py", additions=1, deletions=0, patch="@@ -1 +1 @@\n-x\n+y"),
+						FileDiff(path="b.py", additions=1, deletions=0, patch="@@ -1 +1 @@\n-m\n+n"),
+					],
+				)
+			],
+		)
+		receipts = await dispatcher.dispatch(multi_push)
+		msg_id = receipts[0].message_id
+
+		await ctrl.toggle(bot, -100333, msg_id)
+		row2 = edits[-1]["reply_markup"].inline_keyboard[1]
+		row2_cbs = [b.callback_data for b in row2]
+		assert DIFF_PREV_CALLBACK_DATA in row2_cbs
+		assert DIFF_NEXT_CALLBACK_DATA in row2_cbs
+		assert DIFF_PIN_CALLBACK_DATA in row2_cbs
+		assert row2[1].text == "1/2"
+
+		await ctrl.handle_action(bot, -100333, msg_id, "next")
+		assert edits[-1]["reply_markup"].inline_keyboard[1][1].text == "2/2"
+
+		# Pin cancels auto-collapse timer!
+		edits_before_sleep = len(edits)
+		await ctrl.handle_action(bot, -100333, msg_id, "pin")
+		await asyncio.sleep(0.08)
+		assert len(edits) == edits_before_sleep + 1  # only the pin redraw, NO auto-collapse!
+
+		await ctrl.close()
+		await dispatcher.close()
+	finally:
+		settings_cmd.set_database(old_db)
+		settings_cmd.set_dispatcher(old_disp)
+		await db.close()
+
+
+def test_ci_canceled_draft_pr_prerelease_and_ru_plurals():
+	"""Canceled CI, Draft PR, Pre-release detection, and fixed Russian pluralization."""
+	gl_ci = parse_gitlab_event("Pipeline Hook", {
+		"project": {"path_with_namespace": "team/core"},
+		"user": {"username": "alice", "name": "Alice", "avatar_url": ""},
+		"object_attributes": {
+			"id": 99,
+			"ref": "main",
+			"sha": "abcd1234",
+			"status": "canceled",
+		},
+	})
+	assert gl_ci.status == "canceled"
+	assert gl_ci.trigger_actor == "alice"
+
+	gh_ci = parse_github_event("workflow_run", {
+		"action": "completed",
+		"repository": {"full_name": "team/core"},
+		"sender": {"login": "bob", "avatar_url": ""},
+		"workflow_run": {
+			"name": "Lint",
+			"conclusion": "cancelled",
+			"head_sha": "abcd1234",
+			"head_branch": "main",
+			"triggering_actor": {"login": "bob"},
+		},
+	})
+	assert gh_ci.status == "canceled"
+	assert gh_ci.trigger_actor == "bob"
+
+	gh_pr = parse_github_event("pull_request", {
+		"action": "review_requested",
+		"repository": {"full_name": "team/core"},
+		"requested_reviewer": {"login": "alice"},
+		"pull_request": {
+			"number": 7,
+			"title": "WIP stuff",
+			"draft": True,
+			"user": {"login": "bob", "avatar_url": ""},
+			"head": {"ref": "feat/x"},
+			"base": {"ref": "main"},
+			"requested_reviewers": [{"login": "alice"}],
+		},
+	})
+	assert gh_pr.draft is True
+	assert gh_pr.action == "review_requested"
+	assert "alice" in gh_pr.requested_reviewers
+
+	gl_rel = parse_gitlab_event("Release Hook", {
+		"action": "create",
+		"project": {"path_with_namespace": "team/core"},
+		"tag": "v2.0.0-rc.1",
+		"name": "v2.0.0-rc.1",
+		"description": "Release candidate",
+		"upcoming_release": True,
+		"commit": {"id": "1234abcd", "author": {"name": "Alice", "email": ""}},
+	})
+	assert isinstance(gl_rel, ReleaseEvent)
+	assert gl_rel.prerelease is True
+
+	tr_ru = get_translator("ru")
+	assert tr_ru.plural("binding", 4) == "4 привязки"
+	assert tr_ru.plural("rule", 1) == "1 правило"
+	assert tr_ru.t("bot.filter_btn_add_rule") == "✏️ Правило / !"
+
+
+
+@pytest.mark.asyncio
+async def test_card_size_setting_auto_default_and_cycle(tmp_path):
+	"""Default card size is unconstrained 'auto' and cycles via cfg:cardsize."""
+	from repositorio.commands import settings as settings_cmd
+
+	db = Database(tmp_path / "card_size.db")
+	await db.initialize()
+	old_db = settings_cmd._db
+	settings_cmd.set_database(db)
+	try:
+		assert await db.get_card_size() == "auto"
+
+		edits = []
+		answers = []
+
+		class FakeMsg:
+			chat = SimpleNamespace(id=2085149796)
+			from_user = SimpleNamespace(id=2085149796)
+
+			async def edit_text(self, text: str, reply_markup=None):
+				edits.append((text, reply_markup))
+
+		class FakeCb:
+			data = "cfg:cardsize"
+			message = FakeMsg()
+			from_user = SimpleNamespace(id=2085149796)
+
+			async def answer(self, text: str = "", show_alert: bool = False):
+				answers.append(text)
+
+		for expected in ("4:1", "3:1", "tail", "auto"):
+			await settings_cmd.cb_settings_navigation(FakeCb())
+			assert await db.get_card_size() == expected
+			cbs = [b.callback_data for r in edits[-1][1].inline_keyboard for b in r]
+			assert "cfg:cardsize" in cbs
+	finally:
+		settings_cmd.set_database(old_db)
 		await db.close()

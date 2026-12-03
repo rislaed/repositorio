@@ -43,6 +43,7 @@ LINE_HEIGHT_BODY = 24
 LINE_HEIGHT_TITLE = 27
 SECTION_GAP = 14
 ELEMENT_GAP = 10
+FOOTER_META_GAP = 8
 COMMIT_ROW_GAP = 12
 HEADER_HEIGHT = 32
 
@@ -96,8 +97,10 @@ ACCENT_COMMIT = hex_to_rgb("#3fb950")
 ACCENT_PR_OPEN = hex_to_rgb("#58a6ff")
 ACCENT_PR_MERGED = hex_to_rgb("#a371f7")
 ACCENT_PR_CLOSED = hex_to_rgb("#f85149")
+ACCENT_PR_DRAFT = hex_to_rgb("#8b949e")
 ACCENT_COMMENT = hex_to_rgb("#8b949e")
 ACCENT_RELEASE = hex_to_rgb("#d29922")
+ACCENT_PRERELEASE = hex_to_rgb("#b08800")
 ACCENT_FORCE_PUSH = hex_to_rgb("#f0883e")
 
 # ---------------------------------------------------------------------------
@@ -106,6 +109,7 @@ ACCENT_FORCE_PUSH = hex_to_rgb("#f0883e")
 ACCENT_CI_SUCCESS = hex_to_rgb("#3fb950")
 ACCENT_CI_FAILURE = hex_to_rgb("#f85149")
 ACCENT_CI_PENDING = hex_to_rgb("#d29922")
+ACCENT_CI_CANCELED = hex_to_rgb("#8b949e")
 
 # ---------------------------------------------------------------------------
 # Code stats

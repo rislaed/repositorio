@@ -115,13 +115,24 @@ def _compile_regex(expr: str, *, case_insensitive: bool = False) -> re.Pattern[s
 
 def _glob_to_regex(pattern: str, *, case_insensitive: bool = False) -> re.Pattern[str]:
 	parts: list[str] = ["^"]
-	for ch in pattern:
-		if ch == "*":
+	i = 0
+	n = len(pattern)
+	while i < n:
+		if pattern[i : i + 3] == "**/":
+			parts.append("(?:.*/)?")
+			i += 3
+		elif pattern[i : i + 2] == "**":
 			parts.append(".*")
-		elif ch == "?":
+			i += 2
+		elif pattern[i] == "*":
+			parts.append(".*")
+			i += 1
+		elif pattern[i] == "?":
 			parts.append(".")
+			i += 1
 		else:
-			parts.append(re.escape(ch))
+			parts.append(re.escape(pattern[i]))
+			i += 1
 	parts.append("$")
 	flags = re.IGNORECASE if case_insensitive else 0
 	return re.compile("".join(parts), flags)
@@ -192,3 +203,16 @@ def evaluate_filter_rules(
 		if match_rule(expr, candidate, case_insensitive=case_insensitive):
 			allowed = not negated
 	return allowed
+
+
+def evaluate_path_filters(raw_filter: str, paths: list[str] | tuple[str, ...]) -> bool:
+	"""Evaluate file path rules (`src/**`, `!docs/**`, `!*.lock`) across changed files.
+
+	- Empty rule set (`*`): returns True.
+	- Event with no file paths (e.g. releases, comments, CI): returns True.
+	- Push/file events: returns True if AT LEAST ONE changed path passes the ordered rules.
+	"""
+	rules = parse_filter_rules(raw_filter)
+	if not rules or not paths:
+		return True
+	return any(evaluate_filter_rules(raw_filter, p, case_insensitive=False) for p in paths)

@@ -16,6 +16,7 @@ from .components import (
 	draw_accent_bar,
 	draw_avatar,
 	draw_branch_pill,
+	draw_card_title,
 	draw_repo_header,
 	draw_sha,
 	draw_tag_icon,
@@ -23,6 +24,7 @@ from .components import (
 	draw_text_ellipsis,
 	draw_text_shadowed,
 	measure_branch_pill,
+	measure_card_title,
 	measure_tag_pill,
 	measure_text,
 	resolve_card_height,
@@ -31,6 +33,7 @@ from .components import (
 from .markdown import draw_markdown_block, measure_markdown_block
 from .theme import (
 	ACCENT_BAR_WIDTH,
+	ACCENT_PRERELEASE,
 	ACCENT_RELEASE,
 	AVATAR_RENDER_RADIUS,
 	AVATAR_RENDER_SIZE,
@@ -38,10 +41,10 @@ from .theme import (
 	CARD_WIDTH,
 	ELEMENT_GAP,
 	FONT_FAMILY,
-	FONT_FAMILY_MONO,
 	FONT_SIZE_BODY,
 	FONT_SIZE_SMALL,
 	FONT_SIZE_TITLE,
+	FOOTER_META_GAP,
 	HEADER_HEIGHT,
 	LINE_HEIGHT_BODY,
 	LINE_HEIGHT_TITLE,
@@ -58,6 +61,7 @@ def render_release_card(
 	avatars: dict[str, cairo.ImageSurface | None],
 	tail_rng: random.Random | None = None,
 	lang: str = "en",
+	min_size_mode: str = "auto",
 ) -> bytes:
 	"""Render a release-event card and return PNG bytes."""
 	tr = get_translator(lang)
@@ -76,10 +80,7 @@ def render_release_card(
 	raw_height = CARD_PADDING + HEADER_HEIGHT
 
 	if release_title:
-		title_h, _ = measure_markdown_block(
-			release_title, content_w, MAX_TITLE_LINES,
-			FONT_SIZE_TITLE, LINE_HEIGHT_TITLE, bold=True,
-		)
+		title_h = measure_card_title(release_title, content_w)
 		raw_height += SECTION_GAP + title_h
 
 	if event.body:
@@ -91,15 +92,16 @@ def render_release_card(
 
 	has_meta_line = bool(event.commit_sha or event.branch)
 	meta_row_h = max(float(LINE_HEIGHT_BODY), pill_h_hdr) if event.branch else float(LINE_HEIGHT_BODY)
-	footer_rows_h = AVATAR_RENDER_SIZE + (ELEMENT_GAP + meta_row_h if has_meta_line else 0.0)
+	footer_rows_h = AVATAR_RENDER_SIZE + (FOOTER_META_GAP + meta_row_h if has_meta_line else 0.0)
 	raw_height += SECTION_GAP + footer_rows_h + CARD_PADDING
-	height = resolve_card_height(raw_height, CARD_WIDTH)
+	height = resolve_card_height(raw_height, CARD_WIDTH, min_size_mode=min_size_mode)
 
 	# ------------------------------------------------------------------
 	# Surface
 	# ------------------------------------------------------------------
-	surface, ctx = create_card(CARD_WIDTH, height, tail_rng=tail_rng)
-	draw_accent_bar(ctx, 0, height, ACCENT_RELEASE)
+	accent = ACCENT_PRERELEASE if event.prerelease else ACCENT_RELEASE
+	surface, ctx = create_card(CARD_WIDTH, height, tail_rng=tail_rng, min_size_mode=min_size_mode)
+	draw_accent_bar(ctx, 0, height, accent)
 
 	y = float(CARD_PADDING)
 
@@ -116,14 +118,7 @@ def render_release_card(
 	# --- Release title ---
 	if release_title:
 		y += SECTION_GAP
-		set_font(ctx, FONT_FAMILY, FONT_SIZE_TITLE, bold=True)
-		ascent = ctx.font_extents()[0]
-		block_h = draw_markdown_block(
-			ctx, x_start, y + ascent,
-			release_title, content_w, MAX_TITLE_LINES,
-			FONT_SIZE_TITLE, LINE_HEIGHT_TITLE, TEXT_PRIMARY, bold=True,
-		)
-		y += block_h
+		y += draw_card_title(ctx, x_start, y, release_title, content_w)
 
 	# --- Body ---
 	if event.body:
@@ -149,21 +144,21 @@ def render_release_card(
 
 	set_font(ctx, FONT_FAMILY, FONT_SIZE_BODY, bold=True)
 	name_baseline = centered_baseline(ctx, author_cy)
-	released_label = tr.t("cards.release.released")
+	released_label = tr.t("cards.release.prerelease" if event.prerelease else "cards.release.released")
 	released_w, _ = measure_text(ctx, released_label)
 	name_x = x_start + AVATAR_RENDER_SIZE + ELEMENT_GAP
 	max_name_w = max(60.0, content_w - AVATAR_RENDER_SIZE - ELEMENT_GAP - released_w - 8)
 	drawn_name_w = draw_text_ellipsis(
 		ctx, name_x, name_baseline, event.author.display_name, max_name_w, TEXT_PRIMARY,
 	)
-	draw_text_shadowed(ctx, name_x + drawn_name_w + 8, name_baseline, released_label, ACCENT_RELEASE)
+	draw_text_shadowed(ctx, name_x + drawn_name_w + 8, name_baseline, released_label, accent)
 
 	if has_meta_line:
-		meta_y = author_y + AVATAR_RENDER_SIZE + ELEMENT_GAP
+		meta_y = author_y + AVATAR_RENDER_SIZE + FOOTER_META_GAP
 		meta_cy = meta_y + meta_row_h / 2
 		cx = x_start
 		if event.commit_sha:
-			set_font(ctx, FONT_FAMILY_MONO, FONT_SIZE_SMALL)
+			set_font(ctx, FONT_FAMILY, FONT_SIZE_SMALL)
 			sha_baseline = centered_baseline(ctx, meta_cy)
 			cx += draw_sha(ctx, cx, sha_baseline, event.commit_sha) + ELEMENT_GAP
 		if event.branch:

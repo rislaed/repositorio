@@ -31,6 +31,7 @@ from .theme import (
 	DIFF_HUNK_TEXT,
 	DIFF_LINENO_COLOR,
 	DIFF_SQUARE_NEUTRAL,
+	FONT_FAMILY,
 	FONT_FAMILY_MONO,
 	TEXT_LINK,
 	TEXT_PRIMARY,
@@ -164,23 +165,34 @@ def parse_hunk_preview(
 
 def select_commit_diff_layout(
 	commit: CommitInfo,
+	file_index: int = 0,
 ) -> tuple[FileDiff | None, DiffHunkPreview | None, list[FileDiff]]:
-	"""Pick the expanded file + preview hunk and up to 3 remaining collapsed files."""
+	"""Pick the expanded file + preview hunk (selected by *file_index*) and up to 3 other files."""
 	if not commit.files:
 		return None, None, []
 
+	patchable: list[tuple[int, FileDiff, DiffHunkPreview]] = []
 	for idx, fdiff in enumerate(commit.files):
 		preview = parse_hunk_preview(fdiff.patch)
 		if preview is not None:
-			remaining = [f for j, f in enumerate(commit.files) if j != idx][:MAX_REMAINING_FILES]
-			return fdiff, preview, remaining
+			patchable.append((idx, fdiff, preview))
+
+	if patchable:
+		picked_idx, picked_file, picked_preview = patchable[file_index % len(patchable)]
+		remaining = [f for j, f in enumerate(commit.files) if j != picked_idx][:MAX_REMAINING_FILES]
+		return picked_file, picked_preview, remaining
 
 	return None, None, commit.files[:MAX_REMAINING_FILES]
 
 
-def measure_commit_diff_block(commit: CommitInfo) -> float:
+def count_patchable_files(commit: CommitInfo) -> int:
+	"""Return number of files in *commit* that have a parseable code diff preview."""
+	return sum(1 for f in commit.files if parse_hunk_preview(f.patch) is not None)
+
+
+def measure_commit_diff_block(commit: CommitInfo, file_index: int = 0) -> float:
 	"""Measure total pixel height of the compact diff preview section (0 if no files)."""
-	expanded, preview, remaining = select_commit_diff_layout(commit)
+	expanded, preview, remaining = select_commit_diff_layout(commit, file_index=file_index)
 	if expanded is None and not remaining:
 		return 0.0
 
@@ -201,17 +213,19 @@ def _truncate_path_keep_filename(ctx: cairo.Context, path: str, max_w: float) ->
 	if tw <= max_w:
 		return path
 
-	parts = path.split("/")
+	parts = [p for p in path.split("/") if p]
 	if len(parts) > 2:
-		candidate = f"{parts[0]}/…/{parts[-1]}"
-		cw, _ = measure_text(ctx, candidate)
-		if cw <= max_w:
-			return candidate
+		for tail_count in range(len(parts) - 2, 0, -1):
+			candidate = f"{parts[0]}/…/{'/'.join(parts[-tail_count:])}"
+			cw, _ = measure_text(ctx, candidate)
+			if cw <= max_w:
+				return candidate
 	if len(parts) > 1:
-		candidate = f"…/{parts[-1]}"
-		cw, _ = measure_text(ctx, candidate)
-		if cw <= max_w:
-			return candidate
+		for tail_count in range(len(parts) - 1, 0, -1):
+			candidate = f"…/{'/'.join(parts[-tail_count:])}"
+			cw, _ = measure_text(ctx, candidate)
+			if cw <= max_w:
+				return candidate
 		return truncate_to_width(ctx, parts[-1], max_w)
 	return truncate_to_width(ctx, path, max_w)
 
@@ -293,7 +307,7 @@ def _draw_file_header_content(
 			ctx.set_source_rgb(*color)
 			ctx.fill()
 
-		set_font(ctx, FONT_FAMILY_MONO, DIFF_STAT_FONT_SIZE)
+		set_font(ctx, FONT_FAMILY, DIFF_STAT_FONT_SIZE)
 		stat_baseline = centered_baseline(ctx, cy)
 		cursor = sq_start_x - 8
 		if fdiff.deletions > 0:
@@ -315,7 +329,7 @@ def _draw_file_header_content(
 		right_limit = cursor
 	else:
 		badge_char, badge_color = status_badges.get(fdiff.status, ("M", TEXT_LINK))
-		set_font(ctx, FONT_FAMILY_MONO, DIFF_STAT_FONT_SIZE, bold=True)
+		set_font(ctx, FONT_FAMILY, DIFF_STAT_FONT_SIZE, bold=True)
 		bw, _ = measure_text(ctx, badge_char)
 		ctx.set_source_rgb(*badge_color)
 		ctx.move_to(right_x - bw, centered_baseline(ctx, cy))
@@ -324,7 +338,7 @@ def _draw_file_header_content(
 
 	path_x = x + 26
 	max_path_w = max(40.0, right_limit - path_x - 6)
-	set_font(ctx, FONT_FAMILY_MONO, DIFF_FONT_SIZE)
+	set_font(ctx, FONT_FAMILY, DIFF_FONT_SIZE)
 	fitted_path = _truncate_path_keep_filename(ctx, fdiff.path, max_path_w)
 	ctx.set_source_rgb(*(TEXT_PRIMARY if expanded else TEXT_SECONDARY))
 	ctx.move_to(path_x, centered_baseline(ctx, cy))
@@ -467,9 +481,10 @@ def draw_commit_diff_block(
 	y: float,
 	w: float,
 	commit: CommitInfo,
+	file_index: int = 0,
 ) -> float:
 	"""Draw compact diff snippet + remaining file list fading smoothly to alpha 0."""
-	expanded, preview, remaining = select_commit_diff_layout(commit)
+	expanded, preview, remaining = select_commit_diff_layout(commit, file_index=file_index)
 	if expanded is None and not remaining:
 		return 0.0
 

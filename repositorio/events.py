@@ -83,6 +83,8 @@ class PullRequestEvent:
 	mergeable: bool | None = None
 	merged_by: UserInfo | None = None
 	url: str = ""
+	draft: bool = False
+	requested_reviewers: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -98,6 +100,9 @@ class CommentEvent:
 	reply_to_body: str | None = None
 	reply_to_author: UserInfo | None = None
 	url: str = ""
+	context_title: str = ""
+	comment_id: str = ""
+	reply_to_comment_id: str = ""
 
 
 @dataclass(slots=True)
@@ -112,6 +117,7 @@ class ReleaseEvent:
 	commit_sha: str = ""
 	branch: str = ""
 	url: str = ""
+	prerelease: bool = False
 
 
 @dataclass(slots=True)
@@ -122,10 +128,11 @@ class CIStatusEvent:
 	context_type: str  # "commit" | "pull_request"
 	context_ref: str
 	branch: str
-	status: str  # "success" | "failure" | "pending"
+	status: str  # "success" | "failure" | "pending" | "canceled"
 	pipeline_name: str
 	duration_seconds: int | None = None
 	url: str = ""
+	trigger_actor: str = ""
 
 
 RepositoryEvent = Union[
@@ -135,3 +142,106 @@ RepositoryEvent = Union[
 	ReleaseEvent,
 	CIStatusEvent,
 ]
+
+
+def _user_to_dict(user: UserInfo) -> dict:
+	return {
+		"username": user.username,
+		"display_name": user.display_name,
+		"avatar_url": user.avatar_url,
+		"fallback_avatar_url": user.fallback_avatar_url,
+	}
+
+
+def _user_from_dict(data: dict) -> UserInfo:
+	return UserInfo(
+		username=str(data.get("username") or "unknown"),
+		display_name=str(data.get("display_name") or "unknown"),
+		avatar_url=str(data.get("avatar_url") or ""),
+		fallback_avatar_url=str(data.get("fallback_avatar_url") or ""),
+	)
+
+
+def push_event_to_dict(event: PushEvent) -> dict:
+	"""Serialize a PushEvent into a JSON-compatible dictionary for persistent diff storage."""
+	return {
+		"repository": event.repository,
+		"platform": event.platform,
+		"branch": event.branch,
+		"forced": event.forced,
+		"before_sha": event.before_sha,
+		"after_sha": event.after_sha,
+		"sender": _user_to_dict(event.sender),
+		"additions": event.additions,
+		"deletions": event.deletions,
+		"url": event.url,
+		"commits": [
+			{
+				"sha": c.sha,
+				"message": c.message,
+				"description": c.description,
+				"author": _user_to_dict(c.author),
+				"additions": c.additions,
+				"deletions": c.deletions,
+				"files_added": c.files_added,
+				"files_modified": c.files_modified,
+				"files_removed": c.files_removed,
+				"files_changed_override": c.files_changed_override,
+				"associated_prs": list(c.associated_prs),
+				"files": [
+					{
+						"path": f.path,
+						"status": f.status,
+						"additions": f.additions,
+						"deletions": f.deletions,
+						"patch": f.patch,
+					}
+					for f in c.files
+				],
+			}
+			for c in event.commits
+		],
+	}
+
+
+def push_event_from_dict(data: dict) -> PushEvent:
+	"""Deserialize a PushEvent previously produced by ``push_event_to_dict``."""
+	commits = [
+		CommitInfo(
+			sha=str(c.get("sha") or ""),
+			message=str(c.get("message") or ""),
+			description=str(c.get("description") or ""),
+			author=_user_from_dict(c.get("author") or {}),
+			additions=int(c.get("additions") or 0),
+			deletions=int(c.get("deletions") or 0),
+			files_added=int(c.get("files_added") or 0),
+			files_modified=int(c.get("files_modified") or 0),
+			files_removed=int(c.get("files_removed") or 0),
+			files_changed_override=c.get("files_changed_override"),
+			associated_prs=[int(x) for x in (c.get("associated_prs") or [])],
+			files=[
+				FileDiff(
+					path=str(f.get("path") or ""),
+					status=str(f.get("status") or "modified"),
+					additions=int(f.get("additions") or 0),
+					deletions=int(f.get("deletions") or 0),
+					patch=str(f.get("patch") or ""),
+				)
+				for f in (c.get("files") or [])
+			],
+		)
+		for c in (data.get("commits") or [])
+	]
+	return PushEvent(
+		repository=str(data.get("repository") or ""),
+		platform=str(data.get("platform") or "github"),
+		branch=str(data.get("branch") or ""),
+		forced=bool(data.get("forced")),
+		before_sha=str(data.get("before_sha") or ""),
+		after_sha=str(data.get("after_sha") or ""),
+		commits=commits,
+		sender=_user_from_dict(data.get("sender") or {}),
+		additions=int(data.get("additions") or 0),
+		deletions=int(data.get("deletions") or 0),
+		url=str(data.get("url") or ""),
+	)

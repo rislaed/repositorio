@@ -7,7 +7,7 @@ from urllib.parse import quote
 import aiohttp
 from gitlab import Gitlab
 
-from ..consts import GITLAB_BOT_TOKEN
+from ..consts import GITLAB_BOT_TOKEN, GITLAB_URL
 
 
 def verify_gitlab_token(token_header: str, secret: str) -> bool:
@@ -20,9 +20,10 @@ def verify_gitlab_token(token_header: str, secret: str) -> bool:
 
 
 def create_webhook(client: Gitlab, project_full_name: str, webhook_url: str, secret: str) -> int:
-	"""Create a webhook on a GitLab project. Returns the webhook ID."""
-	project = client.projects.get(project_full_name)
-	hook = project.hooks.create({
+	"""Create a webhook on a GitLab project or group (`group/*`). Returns the webhook ID."""
+	is_group = project_full_name.endswith("/*")
+	target = project_full_name[:-2].strip("/") if is_group else project_full_name.strip("/")
+	payload = {
 		"url": webhook_url,
 		"token": secret,
 		"push_events": True,
@@ -31,30 +32,42 @@ def create_webhook(client: Gitlab, project_full_name: str, webhook_url: str, sec
 		"releases_events": True,
 		"pipeline_events": True,
 		"enable_ssl_verification": True,
-	})
+	}
+	if is_group:
+		payload["subgroup_events"] = True
+		container = client.groups.get(target)
+	else:
+		container = client.projects.get(target)
+	hook = container.hooks.create(payload)
 	return int(hook.id)
 
 
 def delete_webhook(client: Gitlab, project_full_name: str, webhook_id: int) -> None:
-	"""Delete a webhook from a GitLab project."""
-	project = client.projects.get(project_full_name)
-	project.hooks.delete(webhook_id)
+	"""Delete a webhook from a GitLab project or group (`group/*`)."""
+	is_group = project_full_name.endswith("/*")
+	target = project_full_name[:-2].strip("/") if is_group else project_full_name.strip("/")
+	container = client.groups.get(target) if is_group else client.projects.get(target)
+	container.hooks.delete(webhook_id)
 
 
 async def fetch_gitlab_mr_mergeable(project_full_name: str, mr_iid: int) -> bool | None:
 	"""Query GitLab REST API v4 once for MR mergeability status."""
-	if not GITLAB_BOT_TOKEN:
-		return None
 	encoded_proj = quote(project_full_name, safe="")
-	url = f"https://gitlab.com/api/v4/projects/{encoded_proj}/merge_requests/{mr_iid}"
-	headers = {"PRIVATE-TOKEN": GITLAB_BOT_TOKEN}
+	url = f"{GITLAB_URL}/api/v4/projects/{encoded_proj}/merge_requests/{mr_iid}"
+	headers = {"PRIVATE-TOKEN": GITLAB_BOT_TOKEN} if GITLAB_BOT_TOKEN else {}
+	data = None
 	try:
 		async with aiohttp.ClientSession() as session:
 			async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=6)) as resp:
-				if resp.status != 200:
-					return None
-				data = await resp.json()
+				if resp.status in (401, 403) and headers:
+					async with session.get(url, timeout=aiohttp.ClientTimeout(total=6)) as anon_resp:
+						if anon_resp.status == 200:
+							data = await anon_resp.json()
+				elif resp.status == 200:
+					data = await resp.json()
 	except Exception:
+		return None
+	if not isinstance(data, dict):
 		return None
 
 	status = data.get("detailed_merge_status") or data.get("merge_status")

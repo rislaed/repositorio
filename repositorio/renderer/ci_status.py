@@ -21,6 +21,7 @@ from .components import (
 )
 from .theme import (
 	ACCENT_BAR_WIDTH,
+	ACCENT_CI_CANCELED,
 	ACCENT_CI_FAILURE,
 	ACCENT_CI_PENDING,
 	ACCENT_CI_SUCCESS,
@@ -46,6 +47,7 @@ def render_ci_status_card(
 	avatars: dict[str, cairo.ImageSurface | None],
 	tail_rng: random.Random | None = None,
 	lang: str = "en",
+	min_size_mode: str = "auto",
 ) -> bytes:
 	"""Render a CI status event card and return PNG bytes."""
 	tr = get_translator(lang)
@@ -56,22 +58,24 @@ def render_ci_status_card(
 		"success": ACCENT_CI_SUCCESS,
 		"failure": ACCENT_CI_FAILURE,
 		"pending": ACCENT_CI_PENDING,
+		"canceled": ACCENT_CI_CANCELED,
 	}
 	accent = accent_map.get(event.status, ACCENT_CI_PENDING)
 
+	row_h = max(STATUS_INDICATOR_RADIUS * 2, LINE_HEIGHT_BODY)
 	raw_height = (
 		CARD_PADDING
 		+ HEADER_HEIGHT
-		+ SECTION_GAP + max(STATUS_INDICATOR_RADIUS * 2, LINE_HEIGHT_BODY)
-		+ ELEMENT_GAP + LINE_HEIGHT_BODY
+		+ SECTION_GAP + row_h
+		+ SECTION_GAP + LINE_HEIGHT_BODY
 		+ CARD_PADDING
 	)
-	height = resolve_card_height(raw_height, CARD_WIDTH)
+	height = resolve_card_height(raw_height, CARD_WIDTH, min_size_mode=min_size_mode)
 
 	# ------------------------------------------------------------------
 	# Surface
 	# ------------------------------------------------------------------
-	surface, ctx = create_card(CARD_WIDTH, height, tail_rng=tail_rng)
+	surface, ctx = create_card(CARD_WIDTH, height, tail_rng=tail_rng, min_size_mode=min_size_mode)
 	draw_accent_bar(ctx, 0, height, accent)
 
 	y = float(CARD_PADDING)
@@ -84,16 +88,15 @@ def render_ci_status_card(
 	y += HEADER_HEIGHT
 
 	# --- Status row ---
-	y += SECTION_GAP + 6
-	row_h = max(STATUS_INDICATOR_RADIUS * 2, LINE_HEIGHT_BODY)
+	y += SECTION_GAP
 	indicator_cy = y + row_h / 2
 	indicator_cx = x_start + STATUS_INDICATOR_RADIUS
 
-	state_map = {"success": True, "failure": False, "pending": None}
+	state_map = {"success": True, "failure": False, "pending": None, "canceled": "canceled"}
 	draw_check_circle(ctx, indicator_cx, indicator_cy, STATUS_INDICATOR_RADIUS, state_map.get(event.status))
 
 	name_x = indicator_cx + STATUS_INDICATOR_RADIUS + ELEMENT_GAP + 2
-	set_font(ctx, FONT_FAMILY, FONT_SIZE_TITLE, bold=True)
+	set_font(ctx, FONT_FAMILY, FONT_SIZE_TITLE)
 	name_baseline = centered_baseline(ctx, indicator_cy)
 	draw_text_ellipsis(
 		ctx, name_x, name_baseline,
@@ -109,6 +112,7 @@ def render_ci_status_card(
 		"success": "cards.ci.passed",
 		"failure": "cards.ci.failed",
 		"pending": "cards.ci.running",
+		"canceled": "cards.ci.canceled",
 	}
 	status_text = tr.t(status_key_map.get(event.status, "cards.ci.running"))
 	if event.duration_seconds is not None:

@@ -1,6 +1,7 @@
 """aiohttp webhook receiver delegating platform ingestion and unified dispatch."""
 
 from __future__ import annotations
+from html import escape
 import json
 import logging
 import time
@@ -10,13 +11,14 @@ from aiohttp import web
 from .consts import DELIVERY_DEDUP_MAX_SIZE, DELIVERY_DEDUP_TTL
 from .database import Database
 from .platforms import PLATFORMS, PlatformAdapter
-from .transports import NotificationDispatcher
+from .transports import NotificationDispatcher, PreviewStore
 
 log = logging.getLogger(__name__)
 
 _DB_KEY = web.AppKey("db", Database)
 _DISPATCHER_KEY = web.AppKey("dispatcher", NotificationDispatcher)
 _DEDUP_KEY = web.AppKey("dedup", "DeliveryDeduplicator")
+_PREVIEW_KEY = web.AppKey("preview_store", PreviewStore)
 
 
 class DeliveryDeduplicator:
@@ -55,16 +57,20 @@ async def _cleanup_dispatcher(app: web.Application) -> None:
 def create_webhook_app(
 	db: Database,
 	dispatcher: NotificationDispatcher,
+	preview_store: PreviewStore | None = None,
 ) -> web.Application:
 	"""Create the aiohttp webhook server routing every registered PlatformAdapter."""
 	app = web.Application()
 	app[_DB_KEY] = db
 	app[_DISPATCHER_KEY] = dispatcher
 	app[_DEDUP_KEY] = DeliveryDeduplicator()
+	app[_PREVIEW_KEY] = preview_store or PreviewStore()
 	app.on_cleanup.append(_cleanup_dispatcher)
 
 	for adapter in PLATFORMS.values():
 		app.router.add_post(adapter.hook_path, _make_webhook_handler(adapter))
+	app.router.add_get("/p/{token}.png", handle_preview_image)
+	app.router.add_get("/p/{token}", handle_preview_page)
 	app.router.add_get("/health", handle_health)
 	return app
 
@@ -80,6 +86,56 @@ async def handle_health(request: web.Request) -> web.Response:
 	return web.json_response({"status": "ok"})
 
 
+async def handle_preview_image(request: web.Request) -> web.Response:
+	store = request.app[_PREVIEW_KEY]
+	token = request.match_info.get("token", "")
+	entry = await store.get_async(token)
+	if entry is None:
+		return web.Response(status=404, text="Not found")
+	return web.Response(
+		body=entry.image_bytes,
+		content_type="image/png",
+		headers={"Cache-Control": "public, max-age=86400"},
+	)
+
+
+async def handle_preview_page(request: web.Request) -> web.Response:
+	store = request.app[_PREVIEW_KEY]
+	token = request.match_info.get("token", "")
+	entry = await store.get_async(token)
+	if entry is None:
+		return web.Response(status=404, text="Not found")
+
+	ua = request.headers.get("User-Agent", "").lower()
+	is_crawler = any(
+		k in ua for k in ("bot", "telegram", "twitter", "facebook", "discord", "slack", "whatsapp", "preview", "curl")
+	)
+	if entry.target_url and ua and not is_crawler:
+		raise web.HTTPFound(entry.target_url)
+
+	image_url = store.build_image_url(token)
+	title = escape(entry.title or "Repositorio")
+	target_link = (
+		f'<p><a href="{escape(entry.target_url)}">{escape(entry.target_url)}</a></p>'
+		f'<script>window.location.replace({json.dumps(entry.target_url)});</script>'
+		if entry.target_url
+		else ""
+	)
+	html_doc = (
+		"<!doctype html><html><head>"
+		'<meta charset="utf-8">'
+		f"<title>{title}</title>"
+		'<meta property="og:type" content="website">'
+		f'<meta property="og:title" content="{title}">'
+		f'<meta property="og:image" content="{escape(image_url)}">'
+		'<meta property="og:image:type" content="image/png">'
+		'<meta name="twitter:card" content="summary_large_image">'
+		f'<meta name="twitter:image" content="{escape(image_url)}">'
+		f"</head><body>{target_link}</body></html>"
+	)
+	return web.Response(text=html_doc, content_type="text/html")
+
+
 async def handle_webhook(request: web.Request, adapter: PlatformAdapter) -> web.Response:
 	"""Verify, deduplicate, parse, enrich, and dispatch an incoming platform webhook."""
 	event_type = request.headers.get(adapter.event_header, "")
@@ -93,12 +149,15 @@ async def handle_webhook(request: web.Request, adapter: PlatformAdapter) -> web.
 
 	db = request.app[_DB_KEY]
 	repo_name = adapter.extract_repo_name(payload)
-	repo = await db.get_repository_by_platform(adapter.name, repo_name) if repo_name else None
+	repo = await db.find_repository_for_webhook(adapter.name, repo_name) if repo_name else None
 	secret = repo.webhook_secret if repo else adapter.default_secret
 
 	if not adapter.verify_request(request.headers, body, secret):
 		log.warning("Invalid %s webhook signature for %s", adapter.display_name, repo_name or "<unknown>")
 		return web.Response(status=403, text="Invalid signature")
+
+	if repo is not None:
+		await db.touch_repository_webhook(repo.id)
 
 	dedup = request.app[_DEDUP_KEY]
 	if delivery_id and dedup.seen_or_add(f"{adapter.name}:{delivery_id}"):

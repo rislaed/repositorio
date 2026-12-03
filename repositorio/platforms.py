@@ -6,14 +6,16 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 
 from .consts import GITHUB_WEBHOOK_SECRET, GITLAB_WEBHOOK_SECRET
-from .events import RepositoryEvent
+from .events import PushEvent, RepositoryEvent
 from .github import create_github_client
 from .github.enrich import (
 	enrich_github_event,
 	fetch_github_accessible_repos,
 	fetch_github_branches,
+	fetch_github_commit_push,
 	fetch_github_pr_mergeable,
 	fetch_github_users,
+	get_last_github_error,
 )
 from .github.events import parse_github_event
 from .github.hooks import (
@@ -26,7 +28,9 @@ from .gitlab.enrich import (
 	enrich_gitlab_event,
 	fetch_gitlab_accessible_repos,
 	fetch_gitlab_branches,
+	fetch_gitlab_commit_push,
 	fetch_gitlab_users,
+	get_last_gitlab_error,
 )
 from .gitlab.events import parse_gitlab_event
 from .gitlab.hooks import (
@@ -55,6 +59,8 @@ class PlatformAdapter:
 	fetch_branches: Callable[[str], Awaitable[list[str]]]
 	fetch_users: Callable[[str], Awaitable[list[str]]]
 	fetch_accessible_repos: Callable[[], Awaitable[list[str]]]
+	fetch_commit: Callable[[str, str], Awaitable[PushEvent | None]]
+	get_last_error: Callable[[], str]
 	create_webhook_sync: Callable[[str, str, str], str]
 	delete_webhook_sync: Callable[[str, str], None]
 
@@ -65,8 +71,8 @@ class PlatformAdapter:
 		await asyncio.to_thread(self.delete_webhook_sync, full_name, webhook_id)
 
 
-async def _enrich_gitlab(event: RepositoryEvent, _payload: dict) -> None:
-	await enrich_gitlab_event(event)
+async def _enrich_gitlab(event: RepositoryEvent, payload: dict) -> None:
+	await enrich_gitlab_event(event, payload)
 
 
 def _create_gh_hook(full_name: str, webhook_url: str, secret: str) -> str:
@@ -107,6 +113,8 @@ PLATFORMS: dict[str, PlatformAdapter] = {
 		fetch_branches=fetch_github_branches,
 		fetch_users=fetch_github_users,
 		fetch_accessible_repos=fetch_github_accessible_repos,
+		fetch_commit=fetch_github_commit_push,
+		get_last_error=get_last_github_error,
 		create_webhook_sync=_create_gh_hook,
 		delete_webhook_sync=_delete_gh_hook,
 	),
@@ -127,6 +135,8 @@ PLATFORMS: dict[str, PlatformAdapter] = {
 		fetch_branches=fetch_gitlab_branches,
 		fetch_users=fetch_gitlab_users,
 		fetch_accessible_repos=fetch_gitlab_accessible_repos,
+		fetch_commit=fetch_gitlab_commit_push,
+		get_last_error=get_last_gitlab_error,
 		create_webhook_sync=_create_gl_hook,
 		delete_webhook_sync=_delete_gl_hook,
 	),

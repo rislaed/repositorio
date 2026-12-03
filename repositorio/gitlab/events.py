@@ -1,6 +1,7 @@
 """GitLab webhook event parser — converts raw payloads into unified event models."""
 
 from __future__ import annotations
+import re
 from urllib.parse import quote
 
 from ..events import (
@@ -18,6 +19,7 @@ from ..utils.avatars import gravatar_avatar_url
 from ..utils.text import split_commit_message
 
 _ZERO_SHA = "0" * 40
+_PRERELEASE_RE = re.compile(r"(?:^|[-._])(alpha|beta|rc|pre|dev|nightly|snapshot)[0-9.]*(?:$|[-._])", re.IGNORECASE)
 
 
 def parse_gitlab_event(event_type: str, payload: dict) -> RepositoryEvent | None:
@@ -149,34 +151,51 @@ def _parse_merge_request(payload: dict) -> PullRequestEvent | None:
 	elif merge_status in ("cannot_be_merged", "conflict", "cannot_be_merged_recheck"):
 		mergeable = False
 
+	title = str(attrs.get("title", ""))
+	is_draft = bool(
+		attrs.get("draft")
+		or attrs.get("work_in_progress")
+		or title.startswith(("Draft:", "WIP:", "[Draft]", "[WIP]"))
+	)
+	reviewers = [
+		str(r.get("username"))
+		for r in (payload.get("reviewers") or attrs.get("reviewers") or [])
+		if isinstance(r, dict) and r.get("username")
+	]
+
 	return PullRequestEvent(
 		repository=_repo_name(payload),
 		platform="gitlab",
 		action=mapped_action,
 		number=int(attrs.get("iid", 0)),
-		title=attrs.get("title", ""),
+		title=title,
 		source_branch=attrs.get("source_branch", ""),
 		target_branch=attrs.get("target_branch", ""),
 		author=actor,
 		mergeable=mergeable,
 		merged_by=actor if mapped_action == "merged" else None,
 		url=attrs.get("url", ""),
+		draft=is_draft,
+		requested_reviewers=reviewers,
 	)
 
 
 def _parse_note(payload: dict) -> CommentEvent | None:
 	attrs = payload.get("object_attributes") or {}
 	noteable_type = attrs.get("noteable_type", "")
+	context_title = ""
 	if noteable_type == "MergeRequest":
 		mr = payload.get("merge_request") or {}
 		context_type = "pull_request"
 		context_ref = str(mr.get("iid", ""))
-		context_branch = mr.get("source_branch", "")
+		context_branch = mr.get("source_branch") or mr.get("target_branch") or ""
+		context_title = str(mr.get("title") or "")
 	elif noteable_type == "Commit":
 		commit = payload.get("commit") or {}
 		context_type = "commit"
 		context_ref = commit.get("id") or attrs.get("commit_id", "")
 		context_branch = ""
+		context_title, _ = split_commit_message(commit.get("message", ""), commit.get("title", ""))
 	else:
 		return None
 
@@ -196,6 +215,8 @@ def _parse_note(payload: dict) -> CommentEvent | None:
 		body=attrs.get("note", ""),
 		author=author,
 		url=attrs.get("url", ""),
+		context_title=context_title,
+		comment_id=str(attrs.get("id") or ""),
 	)
 
 
@@ -231,11 +252,17 @@ def _parse_release(payload: dict) -> ReleaseEvent | None:
 		or project.get("namespace")
 		or "GitLab"
 	)
+	rel_name = str(payload.get("name") or tag)
+	is_prerelease = bool(
+		payload.get("upcoming_release")
+		or _PRERELEASE_RE.search(tag)
+		or _PRERELEASE_RE.search(rel_name)
+	)
 	return ReleaseEvent(
 		repository=repo_name,
 		platform="gitlab",
 		tag=tag,
-		name=payload.get("name") or tag,
+		name=rel_name,
 		body=payload.get("description") or "",
 		author=UserInfo(
 			username=author_username,
@@ -246,6 +273,7 @@ def _parse_release(payload: dict) -> ReleaseEvent | None:
 		commit_sha=commit_sha,
 		branch=branch,
 		url=release_url,
+		prerelease=is_prerelease,
 	)
 
 
@@ -255,7 +283,7 @@ def _parse_pipeline(payload: dict) -> CIStatusEvent | None:
 	status_map = {
 		"success": "success",
 		"failed": "failure",
-		"canceled": "failure",
+		"canceled": "canceled",
 		"running": "pending",
 		"pending": "pending",
 	}
@@ -277,6 +305,11 @@ def _parse_pipeline(payload: dict) -> CIStatusEvent | None:
 	web_url = project.get("web_url") or (f"https://gitlab.com/{repo_name}" if repo_name else "")
 	pipeline_id = attrs.get("id")
 	pipeline_url = attrs.get("url") or (f"{web_url}/-/pipelines/{pipeline_id}" if web_url and pipeline_id else web_url)
+	trigger_actor = str(
+		(payload.get("user") or {}).get("username")
+		or ((payload.get("commit") or {}).get("author") or {}).get("name")
+		or ""
+	)
 	return CIStatusEvent(
 		repository=repo_name,
 		platform="gitlab",
@@ -287,4 +320,5 @@ def _parse_pipeline(payload: dict) -> CIStatusEvent | None:
 		pipeline_name=attrs.get("name") or f"Pipeline #{attrs.get('id', '')}".strip(),
 		duration_seconds=int(duration) if duration is not None else None,
 		url=pipeline_url,
+		trigger_actor=trigger_actor,
 	)

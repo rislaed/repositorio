@@ -16,12 +16,13 @@ def verify_github_signature(payload_body: bytes, signature_header: str, secret: 
 
 
 def create_webhook(client: Github, repo_full_name: str, webhook_url: str, secret: str, events: list[str] | None = None) -> int:
-	"""Create a webhook on a GitHub repository. Returns the webhook ID."""
+	"""Create a webhook on a GitHub repository or organization (`org/*`). Returns the webhook ID."""
 	if events is None:
 		events = ["push", "pull_request", "issue_comment", "commit_comment",
 		          "pull_request_review_comment", "release", "check_suite", "workflow_run"]
-	repo = client.get_repo(repo_full_name)
-	hook = repo.create_hook("web", {
+	target = repo_full_name[:-2].strip("/") if repo_full_name.endswith("/*") else repo_full_name.strip("/")
+	container = client.get_repo(target) if "/" in target else client.get_organization(target)
+	hook = container.create_hook("web", {
 		"url": webhook_url,
 		"content_type": "json",
 		"secret": secret,
@@ -30,7 +31,8 @@ def create_webhook(client: Github, repo_full_name: str, webhook_url: str, secret
 
 
 def delete_webhook(client: Github, repo_full_name: str, webhook_id: int) -> None:
-	"""Delete a webhook from a GitHub repository."""
-	repo = client.get_repo(repo_full_name)
-	hook = repo.get_hook(webhook_id)
+	"""Delete a webhook from a GitHub repository or organization (`org/*`)."""
+	target = repo_full_name[:-2].strip("/") if repo_full_name.endswith("/*") else repo_full_name.strip("/")
+	container = client.get_repo(target) if "/" in target else client.get_organization(target)
+	hook = container.get_hook(webhook_id)
 	hook.delete()

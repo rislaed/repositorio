@@ -16,12 +16,14 @@ from .components import (
 	draw_arrow_between_pills,
 	draw_avatar,
 	draw_branch_pill,
+	draw_card_title,
 	draw_check_circle,
 	draw_repo_header,
 	draw_stat_badges,
 	draw_text_ellipsis,
 	draw_text_shadowed,
 	measure_branch_pill,
+	measure_card_title,
 	measure_stat_badges,
 	measure_text,
 	resolve_card_height,
@@ -31,6 +33,7 @@ from .markdown import draw_markdown_block, measure_markdown_block
 from .theme import (
 	ACCENT_BAR_WIDTH,
 	ACCENT_PR_CLOSED,
+	ACCENT_PR_DRAFT,
 	ACCENT_PR_MERGED,
 	ACCENT_PR_OPEN,
 	AVATAR_RENDER_RADIUS,
@@ -39,11 +42,11 @@ from .theme import (
 	CARD_WIDTH,
 	ELEMENT_GAP,
 	FONT_FAMILY,
-	FONT_FAMILY_MONO,
 	FONT_SIZE_BODY,
 	FONT_SIZE_SMALL,
 	FONT_SIZE_STAT,
 	FONT_SIZE_TITLE,
+	FOOTER_META_GAP,
 	HEADER_HEIGHT,
 	LINE_HEIGHT_BODY,
 	LINE_HEIGHT_TITLE,
@@ -59,19 +62,21 @@ def render_pull_request_card(
 	avatars: dict[str, cairo.ImageSurface | None],
 	tail_rng: random.Random | None = None,
 	lang: str = "en",
+	min_size_mode: str = "auto",
 ) -> bytes:
 	"""Render a pull-request event card and return PNG bytes."""
 	tr = get_translator(lang)
 	x_start = ACCENT_BAR_WIDTH + CARD_PADDING
 	content_w = CARD_WIDTH - x_start - CARD_PADDING
 
-	action = event.action  # "opened" | "merged" | "closed"
+	action = event.action  # "opened" | "merged" | "closed" | "review_requested"
 	accent_map = {
 		"opened": ACCENT_PR_OPEN,
 		"merged": ACCENT_PR_MERGED,
 		"closed": ACCENT_PR_CLOSED,
+		"review_requested": ACCENT_PR_OPEN,
 	}
-	accent = accent_map.get(action, ACCENT_PR_OPEN)
+	accent = ACCENT_PR_DRAFT if (event.draft and action == "opened") else accent_map.get(action, ACCENT_PR_OPEN)
 
 	tmp = cairo.ImageSurface(cairo.FORMAT_ARGB32, 1, 1)
 	tmp_ctx = cairo.Context(tmp)
@@ -83,10 +88,7 @@ def render_pull_request_card(
 	if ph == 0:
 		ph = 26.0
 
-	title_h, _ = measure_markdown_block(
-		event.title, content_w, MAX_TITLE_LINES,
-		FONT_SIZE_TITLE, LINE_HEIGHT_TITLE, bold=True,
-	)
+	title_h = measure_card_title(event.title, content_w)
 
 	raw_height = (
 		CARD_PADDING
@@ -94,15 +96,15 @@ def render_pull_request_card(
 		+ SECTION_GAP + ph
 		+ SECTION_GAP + title_h
 		+ SECTION_GAP + AVATAR_RENDER_SIZE
-		+ ELEMENT_GAP + LINE_HEIGHT_BODY
+		+ FOOTER_META_GAP + LINE_HEIGHT_BODY
 		+ CARD_PADDING
 	)
-	height = resolve_card_height(raw_height, CARD_WIDTH)
+	height = resolve_card_height(raw_height, CARD_WIDTH, min_size_mode=min_size_mode)
 
 	# ------------------------------------------------------------------
 	# Surface
 	# ------------------------------------------------------------------
-	surface, ctx = create_card(CARD_WIDTH, height, tail_rng=tail_rng)
+	surface, ctx = create_card(CARD_WIDTH, height, tail_rng=tail_rng, min_size_mode=min_size_mode)
 	draw_accent_bar(ctx, 0, height, accent)
 
 	y = float(CARD_PADDING)
@@ -142,17 +144,10 @@ def render_pull_request_card(
 
 	# --- Title (up to 2 lines, Markdown supported) ---
 	y += SECTION_GAP
-	set_font(ctx, FONT_FAMILY, FONT_SIZE_TITLE, bold=True)
-	ascent = ctx.font_extents()[0]
-	title_block_h = draw_markdown_block(
-		ctx, x_start, y + ascent,
-		event.title, content_w, MAX_TITLE_LINES,
-		FONT_SIZE_TITLE, LINE_HEIGHT_TITLE, TEXT_PRIMARY, bold=True,
-	)
-	y += title_block_h
+	y += draw_card_title(ctx, x_start, y, event.title, content_w)
 
 	# --- Footer anchored near bottom of card ---
-	footer_top = height - CARD_PADDING - LINE_HEIGHT_BODY - ELEMENT_GAP - AVATAR_RENDER_SIZE
+	footer_top = height - CARD_PADDING - LINE_HEIGHT_BODY - FOOTER_META_GAP - AVATAR_RENDER_SIZE
 	y_footer = max(y + SECTION_GAP, footer_top)
 
 	actor = event.merged_by if action == "merged" and event.merged_by else event.author
@@ -169,7 +164,8 @@ def render_pull_request_card(
 	set_font(ctx, FONT_FAMILY, FONT_SIZE_BODY, bold=True)
 	row_baseline = centered_baseline(ctx, avatar_cy)
 
-	action_label = tr.t(f"cards.pr.{action}")
+	action_key = "draft" if (event.draft and action == "opened") else action
+	action_label = tr.t(f"cards.pr.{action_key}")
 	action_w, _ = measure_text(ctx, action_label)
 
 	indicator_r = 9.0
@@ -205,7 +201,7 @@ def render_pull_request_card(
 		)
 
 	# --- Bottom stats row: "commits and files" on left + diff stats on right ---
-	stats_y = y_footer + AVATAR_RENDER_SIZE + ELEMENT_GAP
+	stats_y = y_footer + AVATAR_RENDER_SIZE + FOOTER_META_GAP
 	stats_cy = stats_y + LINE_HEIGHT_BODY / 2
 	set_font(ctx, FONT_FAMILY, FONT_SIZE_SMALL)
 	if event.commits_count > 0 and event.files_changed > 0:
@@ -222,7 +218,7 @@ def render_pull_request_card(
 	draw_text_shadowed(ctx, x_start, centered_baseline(ctx, stats_cy), summary_text, TEXT_SECONDARY)
 
 	if event.additions > 0 or event.deletions > 0:
-		set_font(ctx, FONT_FAMILY_MONO, FONT_SIZE_STAT)
+		set_font(ctx, FONT_FAMILY, FONT_SIZE_STAT)
 		stat_w = measure_stat_badges(ctx, additions=event.additions, deletions=event.deletions)
 		draw_stat_badges(
 			ctx, CARD_WIDTH - CARD_PADDING - stat_w, centered_baseline(ctx, stats_cy),

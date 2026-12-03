@@ -90,8 +90,11 @@ async def handle_preview_image(request: web.Request) -> web.Response:
 	store = request.app[_PREVIEW_KEY]
 	token = request.match_info.get("token", "")
 	entry = await store.get_async(token)
+	ua = request.headers.get("User-Agent", "")
 	if entry is None:
+		log.info("OpenGraph image %s -> 404 (ua=%s)", token, ua[:80])
 		return web.Response(status=404, text="Not found")
+	log.info("OpenGraph image %s -> 200 (%d bytes, ua=%s)", token, len(entry.image_bytes), ua[:80])
 	return web.Response(
 		body=entry.image_bytes,
 		content_type="image/png",
@@ -112,11 +115,13 @@ def _png_dimensions(image_bytes: bytes) -> tuple[int, int] | None:
 async def handle_preview_page(request: web.Request) -> web.Response:
 	store = request.app[_PREVIEW_KEY]
 	token = request.match_info.get("token", "").strip()
+	raw_ua = request.headers.get("User-Agent", "")
 	entry = await store.get_async(token)
 	if entry is None:
+		log.info("OpenGraph page %s -> 404 (ua=%s)", token, raw_ua[:80])
 		return web.Response(status=404, text="Not found")
 
-	ua = request.headers.get("User-Agent", "").lower()
+	ua = raw_ua.lower()
 	is_crawler = any(
 		k in ua
 		for k in (
@@ -126,11 +131,14 @@ async def handle_preview_page(request: web.Request) -> web.Response:
 	)
 	is_browser = any(k in ua for k in ("mozilla", "chrome", "safari", "firefox", "edg", "opr", "webkit"))
 	if entry.target_url and is_browser and not is_crawler:
+		log.info("OpenGraph page %s -> 302 (ua=%s)", token, raw_ua[:80])
 		raise web.HTTPFound(entry.target_url)
 
+	log.info("OpenGraph page %s -> 200 (ua=%s)", token, raw_ua[:80])
 	preview_url = store.build_preview_url(token)
 	image_url = store.build_image_url(token)
 	title = escape(entry.title or "Repositorio")
+	description = escape(entry.description or entry.title or "Repositorio event preview")
 	dims = _png_dimensions(entry.image_bytes)
 	dims_meta = (
 		f'<meta property="og:image:width" content="{dims[0]}">'
@@ -151,6 +159,7 @@ async def handle_preview_page(request: web.Request) -> web.Response:
 		'<meta property="og:type" content="website">'
 		f'<meta property="og:url" content="{escape(preview_url)}">'
 		f'<meta property="og:title" content="{title}">'
+		f'<meta property="og:description" content="{description}">'
 		f'<meta property="og:image" content="{escape(image_url)}">'
 		'<meta property="og:image:type" content="image/png">'
 		f"{dims_meta}"
@@ -158,7 +167,11 @@ async def handle_preview_page(request: web.Request) -> web.Response:
 		f'<meta name="twitter:image" content="{escape(image_url)}">'
 		f"</head><body>{target_link}</body></html>"
 	)
-	return web.Response(text=html_doc, content_type="text/html")
+	return web.Response(
+		text=html_doc,
+		content_type="text/html",
+		headers={"Cache-Control": "public, max-age=300"},
+	)
 
 
 async def handle_webhook(request: web.Request, adapter: PlatformAdapter) -> web.Response:

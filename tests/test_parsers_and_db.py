@@ -1932,6 +1932,7 @@ async def test_telegram_link_preview_mode_and_opengraph_routes(tmp_path):
 			assert f'<meta property="og:url" content="https://repositorio.inner-core.org/p/{token}"' in og_html
 			assert '<meta property="og:site_name" content="Repositorio"' in og_html
 			assert '<meta property="og:title" content="feat: link preview (2222222)"' in og_html
+			assert '<meta property="og:description" content="feat: link preview (2222222)"' in og_html
 			assert "<title>feat: link preview (2222222)</title>" in og_html
 			assert 'name="twitter:card" content="summary_large_image"' in og_html
 			assert "<script" not in og_html
@@ -2500,6 +2501,39 @@ async def test_forum_topics_delivery_modes_and_chat_titles(tmp_path):
 
 		text_call = next(p for k, p in sent_calls if k == "text" and p["chat_id"] == -100556)
 		assert "<b>rislaed/app</b>" in text_call["text"]
+		assert text_call.get("reply_markup") is None
+		assert "<i>" not in text_call["text"]
+		assert '<a href="https://github.com/rislaed/app/tree/main"><code>main</code></a>' in text_call["text"]
+		assert '<a href="https://github.com/rislaed/app/commit/3333444455556666"><code>33334444</code></a>' in text_call["text"]
+
+		from repositorio.transports import build_event_text_message
+		from repositorio.i18n import get_translator
+
+		tr_ru = get_translator("ru")
+		for sample_ev in (
+			PullRequestEvent(
+				repository="rislaed/app", platform="github", action="opened", number=12,
+				title="Add clickable tags", source_branch="feat/ui", target_branch="main",
+				author=UserInfo("rislaed", "RislaeD", ""),
+			),
+			CommentEvent(
+				repository="rislaed/app", platform="github", context_type="pull_request",
+				context_ref="12", context_branch="main", body="Looks clean",
+				author=UserInfo("rislaed", "RislaeD", ""), context_title="Add clickable tags",
+			),
+			ReleaseEvent(
+				repository="rislaed/app", platform="github", tag="v1.0.0", name="v1.0.0",
+				body="", author=UserInfo("rislaed", "RislaeD", ""),
+			),
+			CIStatusEvent(
+				repository="rislaed/app", platform="github", context_type="commit",
+				context_ref="33334444", branch="main", status="success", pipeline_name="CI",
+			),
+		):
+			rendered_txt = build_event_text_message(sample_ev, tr_ru)
+			assert "<i>" not in rendered_txt
+			assert "<code>" in rendered_txt and f"<a href=" in rendered_txt
+			assert "<code>" not in rendered_txt or "<a href=" in rendered_txt
 
 		preview_call = next(p for k, p in sent_calls if k == "text" and p["chat_id"] == -100557)
 		assert preview_call.get("link_preview_options") is not None

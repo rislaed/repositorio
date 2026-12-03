@@ -10,7 +10,7 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from ..consts import WEBHOOK_BASE_URL
 from ..database import Database
-from ..i18n import get_translator
+from ..i18n import get_user_translator
 from ..platforms import PLATFORMS, get_platform
 from ..utils.restrictions import OwnerOnly
 from .repo_browser import (
@@ -39,13 +39,13 @@ def set_database(db: Database):
 
 @repos_router.message(Command("start"))
 async def cmd_start(message: Message):
-	tr = get_translator(await _db.get_language())
+	tr = get_user_translator(message)
 	await message.answer(tr.t("bot.start"))
 
 
 @repos_router.message(Command("repos"))
 async def cmd_repos(message: Message):
-	tr = get_translator(await _db.get_language())
+	tr = get_user_translator(message)
 	repos = await _db.list_repositories()
 	if not repos:
 		await message.answer(tr.t("bot.repos_empty"))
@@ -84,7 +84,7 @@ async def _add_manual_and_reply(message: Message, platform: str, raw_target: str
 @repos_router.message(Command("manualhook"))
 async def cmd_manualhook(message: Message):
 	"""Add a repository or org/* with manual webhook instructions & generated secret."""
-	tr = get_translator(await _db.get_language())
+	tr = get_user_translator(message)
 	parts = (message.text or "").split()
 	if len(parts) < 3:
 		await message.answer(tr.t("bot.manualhook_usage"))
@@ -99,7 +99,7 @@ async def cmd_manualhook(message: Message):
 
 @repos_router.message(Command("add"))
 async def cmd_add(message: Message):
-	tr = get_translator(await _db.get_language())
+	tr = get_user_translator(message)
 	parts = (message.text or "").split()
 	if len(parts) == 1 and message.from_user is not None:
 		state = get_browser_state(message.chat.id, message.from_user.id, "cfg_add")
@@ -165,7 +165,7 @@ async def cmd_add(message: Message):
 
 @repos_router.message(Command("remove"))
 async def cmd_remove(message: Message):
-	tr = get_translator(await _db.get_language())
+	tr = get_user_translator(message)
 	parts = (message.text or "").split()
 	if len(parts) < 2:
 		await message.answer(tr.t("bot.remove_usage"))

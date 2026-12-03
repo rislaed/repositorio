@@ -11,7 +11,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 
 from ..database import Database, Repository, Subscription
 from ..filters import split_rule_tokens
-from ..i18n import Translator, get_translator
+from ..i18n import Translator, get_user_translator
 from ..transports import VALID_EVENTS
 from ..utils.restrictions import GroupOwner
 from .filters_ui import (
@@ -22,6 +22,7 @@ from .filters_ui import (
 	format_rules_summary,
 	handle_filter_callback,
 	handle_pending_rule_input,
+	safe_answer_callback,
 	safe_edit_message,
 	set_batch_session,
 	validate_and_serialize_cli_rules,
@@ -174,7 +175,7 @@ async def _resolve_group_sub(
 @group_router.message(Command("settings", "group"))
 async def cmd_group_settings(message: Message):
 	"""Open inline configuration panel for the current Telegram group (or forum topic)."""
-	tr = get_translator(await _db.get_language())
+	tr = get_user_translator(message)
 	title = await _remember_group_title(_db, message) or str(message.chat.id)
 	tid, ttitle = extract_topic_info(message)
 	user_id = message.from_user.id if message.from_user else 0
@@ -187,7 +188,7 @@ async def cmd_group_settings(message: Message):
 @group_router.message(Command("paths"))
 async def cmd_group_paths(message: Message):
 	"""View or set file path filter rules (`src/**`, `!docs/**`, `!*.lock`) for this group."""
-	tr = get_translator(await _db.get_language())
+	tr = get_user_translator(message)
 	parts = (message.text or "").split()
 	repo, sub, rest, error = await _resolve_group_sub(_db, message.chat.id, parts, tr)
 	if error:
@@ -223,7 +224,7 @@ async def cmd_group_paths(message: Message):
 @group_router.message(Command("branches"))
 async def cmd_group_branches(message: Message):
 	"""View or set branch filter rules (whitelist, regex, `!` blacklist) for this group."""
-	tr = get_translator(await _db.get_language())
+	tr = get_user_translator(message)
 	parts = (message.text or "").split()
 	repo, sub, rest, error = await _resolve_group_sub(_db, message.chat.id, parts, tr)
 	if error:
@@ -267,7 +268,7 @@ async def cmd_group_branches(message: Message):
 @group_router.message(Command("users"))
 async def cmd_group_users(message: Message):
 	"""View or set allowed/blacklisted usernames for notifications in this group."""
-	tr = get_translator(await _db.get_language())
+	tr = get_user_translator(message)
 	parts = (message.text or "").split()
 	repo, sub, rest, error = await _resolve_group_sub(_db, message.chat.id, parts, tr)
 	if error:
@@ -315,7 +316,7 @@ async def cmd_group_users(message: Message):
 @group_router.message(Command("events"))
 async def cmd_group_events(message: Message):
 	"""View or set enabled event types for this group."""
-	tr = get_translator(await _db.get_language())
+	tr = get_user_translator(message)
 	parts = (message.text or "").split()
 	repo, sub, rest, error = await _resolve_group_sub(_db, message.chat.id, parts, tr)
 	if error:
@@ -389,7 +390,7 @@ async def msg_group_link_mention(message: Message):
 
 async def _complete_group_link(message: Message, token: str) -> None:
 	user_id = message.from_user.id if message.from_user else 0
-	tr = get_translator(await _db.get_language())
+	tr = get_user_translator(message)
 	ok, repo_id = await _db.consume_link_token(token, user_id)
 	if not ok:
 		await message.answer(tr.t("bot.link_code_invalid"))
@@ -439,8 +440,7 @@ async def cb_group_navigation(callback: CallbackQuery):
 		await callback.answer()
 		return
 
-	lang = await _db.get_language()
-	tr = get_translator(lang)
+	tr = get_user_translator(callback)
 	chat_id = msg.chat.id
 	user_id = callback.from_user.id
 	title = await _remember_group_title(_db, msg) or str(chat_id)
@@ -469,7 +469,7 @@ async def cb_group_navigation(callback: CallbackQuery):
 			return
 		if result == "go":
 			if not state.selected_repo_ids:
-				await callback.answer(tr.t("bot.batch_empty"), show_alert=True)
+				await safe_answer_callback(callback, tr.t("bot.batch_empty"), show_alert=True)
 				return
 			bound_pairs = await _db.get_subscriptions_for_chat(chat_id)
 			active_tid = state.target_thread_id
@@ -504,7 +504,7 @@ async def cb_group_navigation(callback: CallbackQuery):
 		repo_id = _safe_int(parts[2])
 		repo = await _db.get_repository_by_id(repo_id) if repo_id is not None else None
 		if repo is None:
-			await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
 			return
 		state = get_browser_state(chat_id, user_id, "grpcfg")
 		sub_id = await _db.add_subscription(
@@ -517,14 +517,14 @@ async def cb_group_navigation(callback: CallbackQuery):
 				pair[0], pair[1], tr, prefix="grpcfg", chat_titles=chat_titles,
 			)
 			await safe_edit_message(msg, text, markup)
-		await callback.answer(tr.t("bot.cfg_bound_here", id=sub_id))
+		await safe_answer_callback(callback, tr.t("bot.cfg_bound_here", id=sub_id))
 		return
 
 	if action == "sub" and len(parts) >= 3:
 		sub_id = _safe_int(parts[2])
 		pair = await _db.get_subscription_by_id(sub_id) if sub_id is not None else None
 		if pair is None or pair[1].transport != "telegram" or pair[1].chat_id != chat_id:
-			await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
 			return
 		text, markup = build_binding_detail_view(
 			pair[0], pair[1], tr, prefix="grpcfg", chat_titles=chat_titles,
@@ -537,7 +537,7 @@ async def cb_group_navigation(callback: CallbackQuery):
 		sub_id = _safe_int(parts[2])
 		pair = await _db.get_subscription_by_id(sub_id) if sub_id is not None else None
 		if pair is None or pair[1].transport != "telegram" or pair[1].chat_id != chat_id:
-			await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
 			return
 		repo, sub = pair
 		chat_titles = await _db.get_chat_titles()
@@ -560,12 +560,12 @@ async def cb_group_navigation(callback: CallbackQuery):
 		sub_id = _safe_int(parts[2])
 		pair = await _db.get_subscription_by_id(sub_id) if sub_id is not None else None
 		if pair is None or pair[1].transport != "telegram" or pair[1].chat_id != chat_id:
-			await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
 			return
 		await _db.remove_subscription_by_id(sub_id)
 		text, markup = await build_group_home_view(_db, chat_id, user_id, title, tr, reset_browser=False)
 		await safe_edit_message(msg, text, markup)
-		await callback.answer(tr.t("bot.cfg_unbound", id=sub_id))
+		await safe_answer_callback(callback, tr.t("bot.cfg_unbound", id=sub_id))
 		return
 
 	await callback.answer()

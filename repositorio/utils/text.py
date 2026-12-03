@@ -1,5 +1,18 @@
 """Text manipulation helpers."""
 
+import html
+import re
+
+_TG_HTML_TAG_RE = re.compile(
+	r"</?(?:b|strong|i|em|u|ins|s|strike|del|span|tg-spoiler|a|code|pre|blockquote|tg-emoji)\b[^>]*>",
+	re.IGNORECASE,
+)
+
+
+def strip_telegram_html(text: str) -> str:
+	"""Strip Telegram HTML formatting tags and unescape entities for plain-text alerts/toasts."""
+	return html.unescape(_TG_HTML_TAG_RE.sub("", text or ""))
+
 
 def first_line(text: str) -> str:
 	"""Return the first line of text, stripped."""

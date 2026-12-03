@@ -18,6 +18,7 @@ from aiogram.types import (
 	Message,
 )
 
+from ..consts import CARD_SIZE_MODES, DEFAULT_CARD_SIZE_MODE, DEFAULT_LANGUAGE
 from ..database import Database, Repository, Subscription
 from ..filters import (
 	parse_filter_rules,
@@ -25,7 +26,7 @@ from ..filters import (
 	split_rule_tokens,
 	validate_filter_rule,
 )
-from ..i18n import Translator, get_translator
+from ..i18n import Translator, available_locales, get_translator, get_user_translator
 from ..platforms import get_platform
 from ..transports import (
 	DELIVERY_MODES,
@@ -34,6 +35,7 @@ from ..transports import (
 	build_dry_run_event,
 	mask_subscription_target,
 )
+from ..utils.text import strip_telegram_html
 
 if TYPE_CHECKING:
 	from ..transports import NotificationDispatcher
@@ -115,14 +117,36 @@ _batch_sessions: dict[tuple[int, int, str], BatchSession] = {}
 _pending_inputs: dict[tuple[int, int], PendingRuleInput] = {}
 
 
+CARD_SIZE_KEYS: dict[str, str] = {
+	"auto": "bot.cfg_card_size_auto",
+	"4:1": "bot.cfg_card_size_4_1",
+	"3:1": "bot.cfg_card_size_3_1",
+	"tail": "bot.cfg_card_size_tail",
+}
+
+
+async def safe_answer_callback(
+	callback: CallbackQuery,
+	text: str = "",
+	*,
+	show_alert: bool = False,
+) -> None:
+	"""Answer callback with plain text (Telegram toasts/alerts do not parse HTML tags)."""
+	plain = strip_telegram_html(text) if text else ""
+	short_text = (plain[:192] + "...") if len(plain) > 195 else plain
+	try:
+		if short_text:
+			await callback.answer(short_text, show_alert=show_alert)
+		else:
+			await callback.answer()
+	except TelegramBadRequest:
+		if show_alert and plain and callback.message is not None:
+			await callback.message.answer(escape(plain))
+
+
 async def safe_answer_alert(callback: CallbackQuery, text: str) -> None:
 	"""Answer callback as an alert, falling back to a message if query expired."""
-	short_text = text if len(text) <= 195 else text[:192] + "..."
-	try:
-		await callback.answer(short_text, show_alert=True)
-	except TelegramBadRequest:
-		if callback.message is not None:
-			await callback.message.answer(escape(text))
+	await safe_answer_callback(callback, text, show_alert=True)
 
 
 def format_test_delivery_summary(
@@ -457,6 +481,9 @@ def build_binding_detail_view(
 	silent_label = tr.t(f"bot.cfg_silent_{sub.silent_mode or 'smart'}")
 	diff_state = tr.t("bot.cfg_state_on" if sub.show_diff else "bot.cfg_state_off")
 	btn_state = tr.t("bot.cfg_state_on" if sub.show_buttons else "bot.cfg_state_off")
+	lang_label = get_translator(sub.lang or DEFAULT_LANGUAGE).label
+	size_mode = sub.card_size or DEFAULT_CARD_SIZE_MODE
+	size_label = tr.t(CARD_SIZE_KEYS.get(size_mode, "bot.cfg_card_size_auto"))
 
 	text = tr.t(
 		"bot.cfg_sub_detail",
@@ -473,6 +500,8 @@ def build_binding_detail_view(
 		silent=escape(silent_label),
 		diff_state=escape(diff_state),
 		btn_state=escape(btn_state),
+		lang=escape(lang_label),
+		card_size=escape(size_label),
 	)
 
 	active = _parse_event_set(sub.events)
@@ -545,6 +574,17 @@ def build_binding_detail_view(
 				callback_data=f"{prefix}:sil:{sub.id}",
 			),
 		])
+
+	rows.append([
+		InlineKeyboardButton(
+			text=tr.t("bot.cfg_btn_lang", lang=lang_label),
+			callback_data=f"{prefix}:lng:{sub.id}",
+		),
+		InlineKeyboardButton(
+			text=tr.t("bot.cfg_btn_card_size", mode=size_label),
+			callback_data=f"{prefix}:csz:{sub.id}",
+		),
+	])
 
 	rows.append([
 		InlineKeyboardButton(
@@ -650,6 +690,15 @@ def build_batch_detail_view(
 		rows.append([
 			InlineKeyboardButton(text=tr.t("bot.batch_btn_silent", mode=sil_lbl), callback_data=f"{prefix}:m:sil"),
 		])
+
+	langs = {(s.lang or DEFAULT_LANGUAGE).lower() for s in subs}
+	lang_lbl = get_translator(next(iter(langs))).label if len(langs) == 1 else "…"
+	sizes = {(s.card_size or DEFAULT_CARD_SIZE_MODE).lower() for s in subs}
+	size_lbl = tr.t(CARD_SIZE_KEYS.get(next(iter(sizes)), "bot.cfg_card_size_auto")) if len(sizes) == 1 else "…"
+	rows.append([
+		InlineKeyboardButton(text=tr.t("bot.batch_btn_lang", lang=lang_lbl), callback_data=f"{prefix}:m:lng"),
+		InlineKeyboardButton(text=tr.t("bot.cfg_btn_card_size", mode=size_lbl), callback_data=f"{prefix}:m:csz"),
+	])
 	if prefix == "cfg":
 		flt_label = tr.t(
 			"bot.batch_filter_cycle",
@@ -970,15 +1019,15 @@ async def handle_filter_callback(
 	if action == "ev" and sub_id is not None and len(parts) >= 4:
 		pair = await _load_scoped_sub(db, sub_id, expected_chat_id)
 		if pair is None:
-			await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
 			return True
 		repo, sub = pair
 		new_events, err = compute_toggled_events(sub.events, parts[3])
 		if err == "empty":
-			await callback.answer(tr.t("bot.cfg_ev_empty"), show_alert=True)
+			await safe_answer_callback(callback, tr.t("bot.cfg_ev_empty"), show_alert=True)
 			return True
 		if new_events is None:
-			await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
 			return True
 		await db.update_subscription_events_by_id(sub.id, new_events)
 		sub.events = new_events
@@ -988,10 +1037,31 @@ async def handle_filter_callback(
 		await callback.answer()
 		return True
 
+	if action in ("lng", "csz") and sub_id is not None:
+		pair = await _load_scoped_sub(db, sub_id, expected_chat_id)
+		if pair is None:
+			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
+			return True
+		repo, sub = pair
+		if action == "lng":
+			lang_codes = tuple(loc.code for loc in available_locales()) or (DEFAULT_LANGUAGE,)
+			new_lang = _next_cycle(lang_codes, (sub.lang or DEFAULT_LANGUAGE).lower())
+			await db.update_subscription_lang_by_id(sub.id, new_lang)
+			sub.lang = new_lang
+		else:
+			new_size = _next_cycle(CARD_SIZE_MODES, (sub.card_size or DEFAULT_CARD_SIZE_MODE).lower())
+			await db.update_subscription_card_size_by_id(sub.id, new_size)
+			sub.card_size = new_size
+		text, markup = build_binding_detail_view(repo, sub, tr, prefix=prefix, chat_titles=chat_titles)
+		if msg:
+			await safe_edit_message(msg, text, markup)
+		await callback.answer()
+		return True
+
 	if action in ("lp", "fmt", "diff", "btns", "sil") and sub_id is not None:
 		pair = await _load_scoped_sub(db, sub_id, expected_chat_id)
 		if pair is None:
-			await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
 			return True
 		repo, sub = pair
 		if sub.transport != "telegram":
@@ -1026,7 +1096,7 @@ async def handle_filter_callback(
 	if action == "thr" and sub_id is not None:
 		pair = await _load_scoped_sub(db, sub_id, expected_chat_id)
 		if pair is None or msg is None:
-			await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
 			return True
 		_pending_inputs[(msg.chat.id, callback.from_user.id)] = PendingRuleInput(
 			sub_id=sub_id,
@@ -1044,7 +1114,7 @@ async def handle_filter_callback(
 			return True
 		pair = await _load_scoped_sub(db, sub_id, expected_chat_id)
 		if pair is None:
-			await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
 			return True
 		repo, sub = pair
 		target_repo = f"{repo.full_name[:-2]}/dry-run" if repo.full_name.endswith("/*") else repo.full_name
@@ -1070,7 +1140,7 @@ async def handle_filter_callback(
 		page = _safe_int(parts[3]) if len(parts) >= 4 else 0
 		pair = await _load_scoped_sub(db, sub_id, expected_chat_id)
 		if pair is None:
-			await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
 			return True
 		repo, sub = pair
 		choices = await _get_choices(repo, kind, refresh=(page == 0))
@@ -1085,14 +1155,14 @@ async def handle_filter_callback(
 		page = _safe_int(parts[4]) or 0
 		pair = await _load_scoped_sub(db, sub_id, expected_chat_id)
 		if pair is None or idx is None:
-			await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
 			return True
 		repo, sub = pair
 		choices = await _get_choices(repo, kind, refresh=False)
 		if idx < 0 or idx >= len(choices):
 			choices = await _get_choices(repo, kind, refresh=True)
 		if idx < 0 or idx >= len(choices):
-			await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
 			return True
 
 		raw = getattr(sub, attr)
@@ -1109,7 +1179,7 @@ async def handle_filter_callback(
 		page = _safe_int(parts[4]) or 0
 		pair = await _load_scoped_sub(db, sub_id, expected_chat_id)
 		if pair is None or idx is None:
-			await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
 			return True
 		repo, sub = pair
 		rules = parse_filter_rules(getattr(sub, attr))
@@ -1127,7 +1197,7 @@ async def handle_filter_callback(
 		page = _safe_int(parts[3]) if len(parts) >= 4 else 0
 		pair = await _load_scoped_sub(db, sub_id, expected_chat_id)
 		if pair is None:
-			await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
 			return True
 		repo, sub = pair
 		rules = parse_filter_rules(getattr(sub, attr))
@@ -1145,7 +1215,7 @@ async def handle_filter_callback(
 		page = _safe_int(parts[3]) if len(parts) >= 4 else 0
 		pair = await _load_scoped_sub(db, sub_id, expected_chat_id)
 		if pair is None:
-			await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
 			return True
 		repo, sub = pair
 		await _update_rules(db, sub, kind, [])
@@ -1159,7 +1229,7 @@ async def handle_filter_callback(
 	if action in ("bin", "uin", "pin"):
 		pair = await _load_scoped_sub(db, sub_id, expected_chat_id)
 		if pair is None or msg is None:
-			await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
 			return True
 		repo, sub = pair
 		open_act, prompt_key = _KIND_META[kind][1], _KIND_META[kind][9]
@@ -1212,17 +1282,42 @@ async def _handle_batch_callback(
 	user_id = callback.from_user.id
 	session = get_batch_session(msg.chat.id, user_id, prefix)
 	if session is None:
-		await callback.answer(tr.t("bot.batch_expired"), show_alert=True)
+		await safe_answer_callback(callback, tr.t("bot.batch_expired"), show_alert=True)
 		return True
 
 	action = parts[2]
 	pairs = await _load_batch_pairs(db, session, expected_chat_id)
 	if not pairs and action != "flt":
-		await callback.answer(tr.t("bot.batch_empty"), show_alert=True)
+		await safe_answer_callback(callback, tr.t("bot.batch_empty"), show_alert=True)
 		return True
 	chat_titles = await db.get_chat_titles()
 
 	if action == "open":
+		text, markup = build_batch_detail_view(
+			pairs, tr, prefix=prefix, back_cb=session.back_cb, transport_filter=session.transport_filter, chat_titles=chat_titles,
+		)
+		await safe_edit_message(msg, text, markup)
+		await callback.answer()
+		return True
+
+	if action in ("lng", "csz"):
+		subs = [sub for _, sub in pairs]
+		if action == "lng":
+			lang_codes = tuple(loc.code for loc in available_locales()) or (DEFAULT_LANGUAGE,)
+			first_lang = (subs[0].lang or DEFAULT_LANGUAGE).lower()
+			new_lang = _next_cycle(lang_codes, first_lang)
+			updates = [(sub.id, new_lang) for sub in subs if (sub.lang or DEFAULT_LANGUAGE).lower() != new_lang]
+			await db.bulk_update_subscription_lang(updates)
+			for sub in subs:
+				sub.lang = new_lang
+		else:
+			first_size = (subs[0].card_size or DEFAULT_CARD_SIZE_MODE).lower()
+			new_size = _next_cycle(CARD_SIZE_MODES, first_size)
+			updates = [(sub.id, new_size) for sub in subs if (sub.card_size or DEFAULT_CARD_SIZE_MODE).lower() != new_size]
+			await db.bulk_update_subscription_card_size(updates)
+			for sub in subs:
+				sub.card_size = new_size
+
 		text, markup = build_batch_detail_view(
 			pairs, tr, prefix=prefix, back_cb=session.back_cb, transport_filter=session.transport_filter, chat_titles=chat_titles,
 		)
@@ -1285,7 +1380,7 @@ async def _handle_batch_callback(
 		if not filtered_pairs:
 			session.transport_filter = None
 			filtered_pairs = await _load_batch_pairs(db, session, expected_chat_id)
-			await callback.answer(tr.t("bot.batch_empty"), show_alert=False)
+			await safe_answer_callback(callback, tr.t("bot.batch_empty"), show_alert=False)
 		text, markup = build_batch_detail_view(
 			filtered_pairs, tr, prefix=prefix, back_cb=session.back_cb, transport_filter=session.transport_filter, chat_titles=chat_titles,
 		)
@@ -1297,10 +1392,10 @@ async def _handle_batch_callback(
 		subs = [sub for _, sub in pairs]
 		updates, err = compute_batch_event_updates(subs, parts[3])
 		if err == "empty":
-			await callback.answer(tr.t("bot.cfg_ev_empty"), show_alert=True)
+			await safe_answer_callback(callback, tr.t("bot.cfg_ev_empty"), show_alert=True)
 			return True
 		if updates is None:
-			await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
 			return True
 		await db.bulk_update_subscription_events(updates)
 		by_id = dict(updates)
@@ -1334,7 +1429,7 @@ async def _handle_batch_callback(
 			cache_key = (msg.chat.id, user_id, prefix, kind)
 			choices = await _get_batch_choices(pairs, kind, cache_key, refresh=False)
 			if idx is None or idx < 0 or idx >= len(choices):
-				await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+				await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
 				return True
 
 			target = choices[idx]
@@ -1375,7 +1470,7 @@ async def _handle_batch_callback(
 			cache_key = (msg.chat.id, user_id, prefix, kind)
 			cached_rules = _batch_rule_cache.get(cache_key) or []
 			if r_idx is None or r_idx < 0 or r_idx >= len(cached_rules):
-				await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+				await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
 				return True
 
 			target_rule = cached_rules[r_idx]
@@ -1395,7 +1490,7 @@ async def _handle_batch_callback(
 				pairs, choices, page, kind, tr, prefix=prefix, rule_cache_key=cache_key,
 			)
 			await safe_edit_message(msg, text, markup)
-			await callback.answer(tr.t("bot.batch_rule_removed", rule=target_rule, count=changed_count))
+			await safe_answer_callback(callback, tr.t("bot.batch_rule_removed", rule=target_rule, count=changed_count))
 			return True
 
 		if action in ("bstar", "ustar", "pstar"):
@@ -1479,7 +1574,7 @@ async def handle_pending_rule_input(message: Message, db: Database) -> bool:
 		return False
 
 	raw_text = message.text.strip()
-	tr = get_translator(await db.get_language())
+	tr = get_user_translator(message)
 	if raw_text.lower() == "/cancel":
 		_pending_inputs.pop(key, None)
 		await message.answer(tr.t("bot.filter_input_cancelled"))

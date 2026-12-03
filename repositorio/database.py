@@ -8,7 +8,7 @@ import time
 
 import aiosqlite
 
-from .consts import DATABASE_PATH, DEFAULT_LANGUAGE
+from .consts import CARD_SIZE_MODES, DATABASE_PATH, DEFAULT_CARD_SIZE_MODE, DEFAULT_LANGUAGE
 
 
 @dataclass(slots=True)
@@ -39,12 +39,17 @@ class Subscription:
 	show_diff: bool = True
 	show_buttons: bool = True
 	silent_mode: str = "smart"  # "smart" | "always" | "never"
+	lang: str = DEFAULT_LANGUAGE  # Card & text notification language ("en" | "ru" | ...)
+	card_size: str = DEFAULT_CARD_SIZE_MODE  # "auto" | "4:1" | "3:1" | "tail"
 
 	def __post_init__(self) -> None:
 		if self.link_preview and self.delivery_mode == "photo":
 			self.delivery_mode = "link_preview"
 		else:
 			self.link_preview = self.delivery_mode == "link_preview"
+		self.lang = (self.lang or DEFAULT_LANGUAGE).strip().lower() or DEFAULT_LANGUAGE
+		cs = (self.card_size or DEFAULT_CARD_SIZE_MODE).strip().lower()
+		self.card_size = cs if cs in CARD_SIZE_MODES else DEFAULT_CARD_SIZE_MODE
 
 	@property
 	def chat_id(self) -> int | None:
@@ -101,6 +106,8 @@ class Database:
 				show_diff INTEGER NOT NULL DEFAULT 1,
 				show_buttons INTEGER NOT NULL DEFAULT 1,
 				silent_mode TEXT NOT NULL DEFAULT 'smart',
+				lang TEXT NOT NULL DEFAULT 'en',
+				card_size TEXT NOT NULL DEFAULT 'auto',
 				created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
 				UNIQUE(repo_id, transport, target, thread_id)
 			);
@@ -131,6 +138,7 @@ class Database:
 				lang TEXT NOT NULL DEFAULT 'en',
 				tail_seed INTEGER NOT NULL DEFAULT 0,
 				link_preview INTEGER NOT NULL DEFAULT 0,
+				min_size_mode TEXT NOT NULL DEFAULT 'auto',
 				created_at REAL NOT NULL,
 				PRIMARY KEY(chat_id, message_id)
 			);
@@ -224,6 +232,8 @@ class Database:
 					show_diff INTEGER NOT NULL DEFAULT 1,
 					show_buttons INTEGER NOT NULL DEFAULT 1,
 					silent_mode TEXT NOT NULL DEFAULT 'smart',
+					lang TEXT NOT NULL DEFAULT 'en',
+					card_size TEXT NOT NULL DEFAULT 'auto',
 					created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
 					UNIQUE(repo_id, transport, target, thread_id)
 				);
@@ -243,10 +253,26 @@ class Database:
 				("show_diff", "INTEGER NOT NULL DEFAULT 1"),
 				("show_buttons", "INTEGER NOT NULL DEFAULT 1"),
 				("silent_mode", "TEXT NOT NULL DEFAULT 'smart'"),
+				("lang", "TEXT NOT NULL DEFAULT 'en'"),
+				("card_size", "TEXT NOT NULL DEFAULT 'auto'"),
 			)
+			added_cols: set[str] = set()
 			for col_name, col_def in migrations:
 				if cols and col_name not in cols:
 					await self._db.execute(f"ALTER TABLE subscriptions ADD COLUMN {col_name} {col_def}")
+					added_cols.add(col_name)
+			if "lang" in added_cols:
+				lang_cur = await self._db.execute("SELECT value FROM settings WHERE key = 'language'")
+				lang_row = await lang_cur.fetchone()
+				backfill_lang = (str(lang_row["value"]).strip().lower() if lang_row and lang_row["value"] else DEFAULT_LANGUAGE)
+				if backfill_lang:
+					await self._db.execute("UPDATE subscriptions SET lang = ?", (backfill_lang,))
+			if "card_size" in added_cols:
+				size_cur = await self._db.execute("SELECT value FROM settings WHERE key = 'card_size'")
+				size_row = await size_cur.fetchone()
+				backfill_size = (str(size_row["value"]).strip().lower() if size_row and size_row["value"] else DEFAULT_CARD_SIZE_MODE)
+				if backfill_size in CARD_SIZE_MODES:
+					await self._db.execute("UPDATE subscriptions SET card_size = ?", (backfill_size,))
 			await self._db.execute(
 				"UPDATE subscriptions SET delivery_mode = 'link_preview' WHERE link_preview = 1 AND delivery_mode = 'photo'"
 			)
@@ -271,14 +297,21 @@ class Database:
 						show_diff INTEGER NOT NULL DEFAULT 1,
 						show_buttons INTEGER NOT NULL DEFAULT 1,
 						silent_mode TEXT NOT NULL DEFAULT 'smart',
+						lang TEXT NOT NULL DEFAULT 'en',
+						card_size TEXT NOT NULL DEFAULT 'auto',
 						created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
 						UNIQUE(repo_id, transport, target, thread_id)
 					);
-					INSERT INTO subscriptions (id, repo_id, transport, target, label, events, branch_filter, user_filter, path_filter, link_preview, delivery_mode, thread_id, thread_title, show_diff, show_buttons, silent_mode, created_at)
-					SELECT id, repo_id, transport, target, label, events, branch_filter, user_filter, path_filter, link_preview, delivery_mode, thread_id, thread_title, show_diff, show_buttons, silent_mode, {sub_created_expr}
+					INSERT INTO subscriptions (id, repo_id, transport, target, label, events, branch_filter, user_filter, path_filter, link_preview, delivery_mode, thread_id, thread_title, show_diff, show_buttons, silent_mode, lang, card_size, created_at)
+					SELECT id, repo_id, transport, target, label, events, branch_filter, user_filter, path_filter, link_preview, delivery_mode, thread_id, thread_title, show_diff, show_buttons, silent_mode, COALESCE(NULLIF(lang, ''), 'en'), COALESCE(NULLIF(card_size, ''), 'auto'), {sub_created_expr}
 					FROM _subscriptions_old;
 					DROP TABLE _subscriptions_old;
 				""")
+
+		dc_cols_cur = await self._db.execute("PRAGMA table_info(diff_cards)")
+		dc_cols = {row["name"] for row in await dc_cols_cur.fetchall()}
+		if dc_cols and "min_size_mode" not in dc_cols:
+			await self._db.execute("ALTER TABLE diff_cards ADD COLUMN min_size_mode TEXT NOT NULL DEFAULT 'auto'")
 
 		sm_cols_cur = await self._db.execute("PRAGMA table_info(sent_messages)")
 		sm_cols = {row["name"] for row in await sm_cols_cur.fetchall()}
@@ -425,7 +458,7 @@ class Database:
 	_SUB_JOIN_SELECT = (
 		"r.*, s.id as sub_id, s.repo_id, s.transport, s.target, s.label, s.events, "
 		"s.branch_filter, s.user_filter, s.path_filter, s.link_preview, s.delivery_mode, "
-		"s.thread_id, s.thread_title, s.show_diff, s.show_buttons, s.silent_mode"
+		"s.thread_id, s.thread_title, s.show_diff, s.show_buttons, s.silent_mode, s.lang, s.card_size"
 	)
 
 	async def add_subscription(
@@ -446,6 +479,8 @@ class Database:
 		show_diff: bool = True,
 		show_buttons: bool = True,
 		silent_mode: str = "smart",
+		lang: str | None = None,
+		card_size: str | None = None,
 	) -> int:
 		"""Create or update a delivery binding for (repo, transport, target, thread_id). Returns its row ID."""
 		db = self._ensure_connected()
@@ -453,14 +488,20 @@ class Database:
 		resolved_mode = delivery_mode or ("link_preview" if link_preview else "photo")
 		resolved_lp = int(resolved_mode == "link_preview")
 		tid = int(thread_id or 0)
+		explicit_lang = (lang or "").strip().lower()
+		resolved_lang = explicit_lang or DEFAULT_LANGUAGE
+		explicit_size = (card_size or "").strip().lower()
+		if explicit_size and explicit_size not in CARD_SIZE_MODES:
+			explicit_size = DEFAULT_CARD_SIZE_MODE
+		resolved_size = explicit_size or DEFAULT_CARD_SIZE_MODE
 		await db.execute(
 			"""
 			INSERT INTO subscriptions (
 				repo_id, transport, target, label, events, branch_filter, user_filter,
 				path_filter, link_preview, delivery_mode, thread_id, thread_title,
-				show_diff, show_buttons, silent_mode
+				show_diff, show_buttons, silent_mode, lang, card_size
 			)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(repo_id, transport, target, thread_id) DO UPDATE SET
 				events = excluded.events,
 				branch_filter = excluded.branch_filter,
@@ -472,12 +513,15 @@ class Database:
 				show_diff = excluded.show_diff,
 				show_buttons = excluded.show_buttons,
 				silent_mode = excluded.silent_mode,
+				lang = CASE WHEN ? != '' THEN ? ELSE subscriptions.lang END,
+				card_size = CASE WHEN ? != '' THEN ? ELSE subscriptions.card_size END,
 				label = CASE WHEN excluded.label != '' THEN excluded.label ELSE subscriptions.label END
 			""",
 			(
 				repo_id, transport, target_str, label, events, branch_filter, user_filter,
 				path_filter, resolved_lp, resolved_mode, tid, thread_title,
-				int(show_diff), int(show_buttons), silent_mode,
+				int(show_diff), int(show_buttons), silent_mode, resolved_lang, resolved_size,
+				explicit_lang, explicit_lang, explicit_size, explicit_size,
 			),
 		)
 		cleaned_label = (label or "").strip()
@@ -627,6 +671,8 @@ class Database:
 				show_diff=bool(r["show_diff"]) if "show_diff" in keys else True,
 				show_buttons=bool(r["show_buttons"]) if "show_buttons" in keys else True,
 				silent_mode=str(r["silent_mode"]) if "silent_mode" in keys else "smart",
+				lang=str(r["lang"]) if ("lang" in keys and r["lang"]) else DEFAULT_LANGUAGE,
+				card_size=str(r["card_size"]) if ("card_size" in keys and r["card_size"]) else DEFAULT_CARD_SIZE_MODE,
 			),
 		)
 
@@ -646,6 +692,8 @@ class Database:
 			show_diff=bool(row["show_diff"]) if "show_diff" in keys else True,
 			show_buttons=bool(row["show_buttons"]) if "show_buttons" in keys else True,
 			silent_mode=str(row["silent_mode"]) if "silent_mode" in keys else "smart",
+			lang=str(row["lang"]) if ("lang" in keys and row["lang"]) else DEFAULT_LANGUAGE,
+			card_size=str(row["card_size"]) if ("card_size" in keys and row["card_size"]) else DEFAULT_CARD_SIZE_MODE,
 		)
 
 	async def update_subscription_events_by_id(self, sub_id: int, events: str) -> bool:
@@ -853,6 +901,43 @@ class Database:
 		)
 		await db.commit()
 
+	async def update_subscription_lang_by_id(self, sub_id: int, lang: str) -> bool:
+		db = self._ensure_connected()
+		norm = (lang or DEFAULT_LANGUAGE).strip().lower() or DEFAULT_LANGUAGE
+		cursor = await db.execute("UPDATE subscriptions SET lang = ? WHERE id = ?", (norm, sub_id))
+		await db.commit()
+		return cursor.rowcount > 0
+
+	async def bulk_update_subscription_lang(self, updates: Sequence[tuple[int, str]]) -> None:
+		if not updates:
+			return
+		db = self._ensure_connected()
+		await db.executemany(
+			"UPDATE subscriptions SET lang = ? WHERE id = ?",
+			[((lang or DEFAULT_LANGUAGE).strip().lower() or DEFAULT_LANGUAGE, sub_id) for sub_id, lang in updates],
+		)
+		await db.commit()
+
+	async def update_subscription_card_size_by_id(self, sub_id: int, card_size: str) -> bool:
+		db = self._ensure_connected()
+		norm = (card_size or DEFAULT_CARD_SIZE_MODE).strip().lower()
+		if norm not in CARD_SIZE_MODES:
+			norm = DEFAULT_CARD_SIZE_MODE
+		cursor = await db.execute("UPDATE subscriptions SET card_size = ? WHERE id = ?", (norm, sub_id))
+		await db.commit()
+		return cursor.rowcount > 0
+
+	async def bulk_update_subscription_card_size(self, updates: Sequence[tuple[int, str]]) -> None:
+		if not updates:
+			return
+		db = self._ensure_connected()
+		rows = []
+		for sub_id, cs in updates:
+			norm = (cs or DEFAULT_CARD_SIZE_MODE).strip().lower()
+			rows.append((norm if norm in CARD_SIZE_MODES else DEFAULT_CARD_SIZE_MODE, sub_id))
+		await db.executemany("UPDATE subscriptions SET card_size = ? WHERE id = ?", rows)
+		await db.commit()
+
 	async def update_subscription_thread_by_id(self, sub_id: int, thread_id: int, thread_title: str = "") -> bool:
 		"""Assign or clear forum topic `thread_id` on an existing subscription."""
 		db = self._ensure_connected()
@@ -1036,29 +1121,6 @@ class Database:
 		)
 		await db.commit()
 
-	async def get_language(self) -> str:
-		"""Return the active bot & card language code."""
-		return await self.get_setting("language", DEFAULT_LANGUAGE) or DEFAULT_LANGUAGE
-
-	async def set_language(self, lang: str) -> None:
-		"""Set the active bot & card language code."""
-		await self.set_setting("language", lang.lower())
-
-	async def get_card_size(self) -> str:
-		"""Return the configured minimum card height mode (`auto`, `4:1`, `3:1`, `tail`)."""
-		from .consts import CARD_SIZE_MODES, DEFAULT_CARD_SIZE_MODE
-		val = (await self.get_setting("card_size", DEFAULT_CARD_SIZE_MODE) or DEFAULT_CARD_SIZE_MODE).strip().lower()
-		return val if val in CARD_SIZE_MODES else DEFAULT_CARD_SIZE_MODE
-
-	async def set_card_size(self, mode: str) -> str:
-		"""Persist minimum card height mode (`auto`, `4:1`, `3:1`, `tail`). Returns stored mode."""
-		from .consts import CARD_SIZE_MODES, DEFAULT_CARD_SIZE_MODE
-		norm = (mode or DEFAULT_CARD_SIZE_MODE).strip().lower()
-		if norm not in CARD_SIZE_MODES:
-			norm = DEFAULT_CARD_SIZE_MODE
-		await self.set_setting("card_size", norm)
-		return norm
-
 	# --- Persistent Single-Commit Diffs ---
 
 	async def save_diff_card(
@@ -1070,17 +1132,19 @@ class Database:
 		tail_seed: int,
 		*,
 		link_preview: bool = False,
+		min_size_mode: str = DEFAULT_CARD_SIZE_MODE,
 		max_rows: int = 5000,
 	) -> None:
 		"""Persist single-commit diff metadata in SQLite so diff toggle never expires across restarts."""
 		db = self._ensure_connected()
 		now = time.time()
+		norm_size = (min_size_mode or DEFAULT_CARD_SIZE_MODE).strip().lower()
 		await db.execute(
 			"""
-			INSERT OR REPLACE INTO diff_cards (chat_id, message_id, event_json, lang, tail_seed, link_preview, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?)
+			INSERT OR REPLACE INTO diff_cards (chat_id, message_id, event_json, lang, tail_seed, link_preview, min_size_mode, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 			""",
-			(chat_id, message_id, event_json, lang, tail_seed, int(link_preview), now),
+			(chat_id, message_id, event_json, lang, tail_seed, int(link_preview), norm_size, now),
 		)
 		await db.execute(
 			"""
@@ -1092,17 +1156,19 @@ class Database:
 		)
 		await db.commit()
 
-	async def get_diff_card(self, chat_id: int, message_id: int) -> tuple[str, str, int, bool] | None:
-		"""Load ``(event_json, lang, tail_seed, link_preview)`` for a sent message."""
+	async def get_diff_card(self, chat_id: int, message_id: int) -> tuple[str, str, int, bool, str] | None:
+		"""Load ``(event_json, lang, tail_seed, link_preview, min_size_mode)`` for a sent message."""
 		db = self._ensure_connected()
 		cursor = await db.execute(
-			"SELECT event_json, lang, tail_seed, link_preview FROM diff_cards WHERE chat_id = ? AND message_id = ?",
+			"SELECT event_json, lang, tail_seed, link_preview, min_size_mode FROM diff_cards WHERE chat_id = ? AND message_id = ?",
 			(chat_id, message_id),
 		)
 		row = await cursor.fetchone()
 		if row is None:
 			return None
-		return str(row["event_json"]), str(row["lang"]), int(row["tail_seed"]), bool(row["link_preview"])
+		keys = row.keys()
+		size_val = str(row["min_size_mode"]) if ("min_size_mode" in keys and row["min_size_mode"]) else DEFAULT_CARD_SIZE_MODE
+		return str(row["event_json"]), str(row["lang"]), int(row["tail_seed"]), bool(row["link_preview"]), size_val
 
 	# --- Telegram Reply Threading ---
 

@@ -136,8 +136,15 @@ async def handle_preview_page(request: web.Request) -> web.Response:
 	log.info("OpenGraph page %s -> 200 (ua=%s)", token, raw_ua[:80])
 	preview_url = store.build_preview_url(token)
 	image_url = store.build_image_url(token, entry.image_bytes)
-	title = escape(entry.title or "Repositorio")
-	description = escape(entry.description or entry.title or "Repositorio event preview")
+	raw_title = entry.title or "Repositorio"
+	title = escape(raw_title)
+	raw_desc = (entry.description or "").strip()
+	desc_meta = (
+		f'<meta property="og:description" content="{escape(raw_desc)}">'
+		f'<meta name="twitter:description" content="{escape(raw_desc)}">'
+		if raw_desc and raw_desc != raw_title
+		else ""
+	)
 	mime, _, w, h = detect_preview_image_meta(entry.image_bytes)
 	dims_meta = (
 		f'<meta property="og:image:width" content="{w}">'
@@ -154,18 +161,16 @@ async def handle_preview_page(request: web.Request) -> web.Response:
 		'<!doctype html><html lang="en" prefix="og: https://ogp.me/ns#"><head>'
 		'<meta charset="utf-8">'
 		f"<title>{title}</title>"
-		'<meta property="og:site_name" content="Repositorio">'
 		'<meta property="og:type" content="website">'
 		f'<meta property="og:url" content="{escape(preview_url)}">'
 		f'<meta property="og:title" content="{title}">'
-		f'<meta property="og:description" content="{description}">'
+		f"{desc_meta}"
 		f'<meta property="og:image" content="{escape(image_url)}">'
 		f'<meta property="og:image:secure_url" content="{escape(image_url)}">'
 		f'<meta property="og:image:type" content="{escape(mime)}">'
 		f"{dims_meta}"
 		'<meta name="twitter:card" content="summary_large_image">'
 		f'<meta name="twitter:title" content="{title}">'
-		f'<meta name="twitter:description" content="{description}">'
 		f'<meta name="twitter:image" content="{escape(image_url)}">'
 		f"</head><body>{target_link}</body></html>"
 	)

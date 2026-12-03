@@ -31,6 +31,7 @@ from aiogram.types import (
 )
 
 from .consts import (
+	DEFAULT_CARD_SIZE_MODE,
 	DEFAULT_LANGUAGE,
 	DIFF_STATE_MAX_SIZE,
 	DIFF_TOGGLE_DURATION_SECONDS,
@@ -57,7 +58,8 @@ from .events import (
 	push_event_from_dict,
 	push_event_to_dict,
 )
-from .i18n import Translator, get_translator
+from .i18n import Translator, get_translator, resolve_telegram_language
+from .utils.text import strip_telegram_html
 from .filters import evaluate_filter_rules, evaluate_path_filters, parse_filter_rules
 from .platforms import get_platform
 from .renderer import render_event
@@ -340,15 +342,40 @@ def build_event_keyboard(
 	diff_expanded: bool = False,
 	*,
 	omit_primary_url: bool = False,
+	link_preview: bool = False,
 	show_diff: bool = True,
 	show_buttons: bool = True,
 	diff_page: int = 0,
 	diff_total: int = 0,
 	diff_pinned: bool = False,
 ) -> InlineKeyboardMarkup | None:
-	"""Build compact inline keyboard for Telegram cards (plus 2nd row diff pager when expanded)."""
+	"""Build compact inline keyboard for Telegram cards (single diff row in link_preview mode)."""
 	if not show_buttons:
 		return None
+	if link_preview:
+		has_diff = (
+			isinstance(event, PushEvent)
+			and len(event.commits) == 1
+			and show_diff
+			and bool(event.commits[0].files)
+		)
+		if not has_diff:
+			return None
+		if not diff_expanded:
+			return InlineKeyboardMarkup(inline_keyboard=[[
+				InlineKeyboardButton(text=tr.t("cards.actions.diff_show"), callback_data=DIFF_TOGGLE_CALLBACK_DATA),
+			]])
+		row: list[InlineKeyboardButton] = [
+			InlineKeyboardButton(text=tr.t("cards.actions.diff_hide"), callback_data=DIFF_TOGGLE_CALLBACK_DATA),
+		]
+		if diff_total > 1:
+			row.append(InlineKeyboardButton(text="◀", callback_data=DIFF_PREV_CALLBACK_DATA))
+			row.append(InlineKeyboardButton(text=f"{(diff_page % diff_total) + 1}/{diff_total}", callback_data=DIFF_NOOP_CALLBACK_DATA))
+			row.append(InlineKeyboardButton(text="▶", callback_data=DIFF_NEXT_CALLBACK_DATA))
+		pin_key = "cards.actions.diff_unpin" if diff_pinned else "cards.actions.diff_pin"
+		row.append(InlineKeyboardButton(text=tr.t(pin_key), callback_data=DIFF_PIN_CALLBACK_DATA))
+		return InlineKeyboardMarkup(inline_keyboard=[row])
+
 	base = _repo_base_url(event)
 	primary_url = build_event_url(event)
 	if not base and not primary_url:
@@ -851,10 +878,94 @@ def resolve_disable_notification(silent_mode: str, event: RepositoryEvent, *, ha
 	return True
 
 
-def build_link_preview_message(preview_url: str, *, mentions: list[str] | tuple[str, ...] = ()) -> tuple[str, LinkPreviewOptions]:
-	"""Build zero-text (or ping-annotated) HTML anchor + large Telegram LinkPreviewOptions."""
+def _plain_link(label: str, href: str) -> str:
+	esc = escape(label)
+	return f'<a href="{escape(href)}">{esc}</a>' if href else esc
+
+
+def _build_link_preview_summary(event: RepositoryEvent, tr: Translator | None = None) -> str:
+	"""Format branch & comparison links for the mandatory `link_preview` message text line."""
+	base = _repo_base_url(event)
+	if not base:
+		return ""
+	is_gl = event.platform == "gitlab"
+
+	if isinstance(event, PushEvent):
+		branch_part = _plain_link(event.branch, _branch_url(base, is_gl, event.branch)) if event.branch else ""
+		compare_part = ""
+		if _is_real_sha(event.before_sha) and _is_real_sha(event.after_sha) and event.before_sha != event.after_sha:
+			label = f"{event.before_sha[:8]}...{event.after_sha[:8]}"
+			compare_part = _plain_link(label, _compare_url(base, is_gl, event.before_sha, event.after_sha))
+		parts: list[str] = []
+		if branch_part and compare_part:
+			parts.append(f"{branch_part} ({compare_part})")
+		elif branch_part or compare_part:
+			parts.append(branch_part or compare_part)
+		seen_prs: set[int] = set()
+		for c in event.commits:
+			for pr_num in c.associated_prs:
+				if pr_num not in seen_prs and len(seen_prs) < 3:
+					seen_prs.add(pr_num)
+					parts.append(_plain_link(f"#{pr_num}", _pr_url(base, is_gl, pr_num)))
+		return " · ".join(parts)
+
+	if isinstance(event, PullRequestEvent):
+		src = _plain_link(event.source_branch, _branch_url(base, is_gl, event.source_branch)) if event.source_branch else ""
+		dst = _plain_link(event.target_branch, _branch_url(base, is_gl, event.target_branch)) if event.target_branch else ""
+		branch_str = f"{src} → {dst}" if (src and dst) else (src or dst)
+		diff_part = ""
+		if event.number:
+			diff_url = f"{_pr_url(base, is_gl, event.number)}/{'diffs' if is_gl else 'files'}"
+			diff_lbl = tr.t("cards.actions.compare") if tr is not None else "🔀"
+			diff_part = _plain_link(diff_lbl, diff_url)
+		if branch_str and diff_part:
+			return f"{branch_str} ({diff_part})"
+		return branch_str or diff_part
+
+	if isinstance(event, CommentEvent):
+		parts = []
+		if event.context_branch:
+			parts.append(_plain_link(event.context_branch, _branch_url(base, is_gl, event.context_branch)))
+		if event.context_ref:
+			if event.context_type == "pull_request":
+				parts.append(_plain_link(f"#{event.context_ref}", _pr_url(base, is_gl, event.context_ref)))
+			elif _is_real_sha(event.context_ref):
+				parts.append(_plain_link(event.context_ref[:8], _commit_url(base, is_gl, event.context_ref)))
+		return " · ".join(parts)
+
+	if isinstance(event, ReleaseEvent):
+		branch_part = _plain_link(event.branch, _branch_url(base, is_gl, event.branch)) if event.branch else ""
+		commit_part = _plain_link(event.commit_sha[:8], _commit_url(base, is_gl, event.commit_sha)) if _is_real_sha(event.commit_sha) else ""
+		if branch_part and commit_part:
+			return f"{branch_part} ({commit_part})"
+		return branch_part or commit_part
+
+	if isinstance(event, CIStatusEvent):
+		parts = []
+		if event.branch:
+			parts.append(_plain_link(event.branch, _branch_url(base, is_gl, event.branch)))
+		if event.context_ref:
+			if event.context_type == "pull_request":
+				parts.append(_plain_link(f"#{event.context_ref}", _pr_url(base, is_gl, event.context_ref)))
+			elif _is_real_sha(event.context_ref):
+				parts.append(_plain_link(event.context_ref[:8], _commit_url(base, is_gl, event.context_ref)))
+		return " · ".join(parts)
+
+	return ""
+
+
+def build_link_preview_message(
+	preview_url: str,
+	*,
+	event: RepositoryEvent | None = None,
+	tr: Translator | None = None,
+	mentions: list[str] | tuple[str, ...] = (),
+) -> tuple[str, LinkPreviewOptions]:
+	"""Build compact branch/compare link text + large Telegram LinkPreviewOptions."""
+	summary = _build_link_preview_summary(event, tr) if event is not None else ""
+	body_line = summary or f'<a href="{escape(preview_url)}">&#8288;</a>'
 	ping_tail = f"\n🔔 {' '.join(escape(m) for m in mentions)}" if mentions else ""
-	text = f'<a href="{escape(preview_url)}">&#8288;</a>{ping_tail}'
+	text = f"{body_line}{ping_tail}"
 	options = LinkPreviewOptions(
 		is_disabled=False,
 		url=preview_url,
@@ -1011,7 +1122,12 @@ async def _edit_telegram_card(
 			title=build_event_og_title(event, tr),
 			target_url=build_event_url(event),
 		)
-		text, lp_opts = build_link_preview_message(preview_store.build_preview_url(token), mentions=mentions)
+		text, lp_opts = build_link_preview_message(
+			preview_store.build_preview_url(token),
+			event=event,
+			tr=tr,
+			mentions=mentions,
+		)
 		await bot.edit_message_text(
 			chat_id=chat_id,
 			message_id=message_id,
@@ -1135,6 +1251,7 @@ class SingleDiffController:
 		tail_seed: int,
 		*,
 		link_preview: bool = False,
+		min_size_mode: str = DEFAULT_CARD_SIZE_MODE,
 	) -> None:
 		"""Persist diff payload in SQLite so toggling still works after bot restarts."""
 		if self._db is None:
@@ -1142,7 +1259,8 @@ class SingleDiffController:
 		try:
 			payload_json = json.dumps(push_event_to_dict(event), ensure_ascii=False)
 			await self._db.save_diff_card(
-				chat_id, message_id, payload_json, lang, tail_seed, link_preview=link_preview,
+				chat_id, message_id, payload_json, lang, tail_seed,
+				link_preview=link_preview, min_size_mode=min_size_mode,
 			)
 		except Exception:
 			log.debug("Failed to persist diff card (%d, %d)", chat_id, message_id, exc_info=True)
@@ -1170,21 +1288,20 @@ class SingleDiffController:
 		message_id: int,
 		reply_markup: InlineKeyboardMarkup | None,
 	) -> _DiffEntry | None:
-		card_size = await self._db.get_card_size() if self._db is not None else "auto"
 		if self._db is not None:
 			row = await self._db.get_diff_card(chat_id, message_id)
 			if row is not None:
-				event_json, lang, tail_seed, link_preview = row
+				event_json, lang, tail_seed, link_preview, min_size_mode = row
 				try:
 					event = push_event_from_dict(json.loads(event_json))
 					avatars = await self._resolve_avatars(event)
 					collapsed_png = render_event(
 						event, avatars, tail_rng=random.Random(tail_seed), lang=lang, show_diff=False,
-						min_size_mode=card_size,
+						min_size_mode=min_size_mode,
 					)
 					self.register(
 						chat_id, message_id, event, avatars, lang, tail_seed, collapsed_png,
-						link_preview=link_preview, min_size_mode=card_size,
+						link_preview=link_preview, min_size_mode=min_size_mode,
 					)
 					return self.get(chat_id, message_id)
 				except Exception:
@@ -1198,7 +1315,17 @@ class SingleDiffController:
 				fetched = await adapter.fetch_commit(repo_name, sha)
 				if fetched is not None and fetched.commits:
 					avatars = await self._resolve_avatars(fetched)
-					lang = await self._db.get_language() if self._db is not None else DEFAULT_LANGUAGE
+					lang = DEFAULT_LANGUAGE
+					card_size = DEFAULT_CARD_SIZE_MODE
+					if self._db is not None:
+						for r, sub in await self._db.get_subscriptions_for_chat(chat_id):
+							if r.platform == platform and (
+								r.full_name.lower() == repo_name.lower()
+								or (r.full_name.endswith("/*") and repo_name.lower().startswith(r.full_name[:-1].lower()))
+							):
+								lang = sub.lang or DEFAULT_LANGUAGE
+								card_size = sub.card_size or DEFAULT_CARD_SIZE_MODE
+								break
 					tail_seed = hash((chat_id, message_id)) & 0x7FFFFFFF
 					collapsed_png = render_event(
 						fetched, avatars, tail_rng=random.Random(tail_seed), lang=lang, show_diff=False,
@@ -1208,7 +1335,10 @@ class SingleDiffController:
 						chat_id, message_id, fetched, avatars, lang, tail_seed, collapsed_png,
 						link_preview=False, min_size_mode=card_size,
 					)
-					await self.persist(chat_id, message_id, fetched, lang, tail_seed, link_preview=False)
+					await self.persist(
+						chat_id, message_id, fetched, lang, tail_seed,
+						link_preview=False, min_size_mode=card_size,
+					)
 					return self.get(chat_id, message_id)
 		return None
 
@@ -1240,7 +1370,7 @@ class SingleDiffController:
 			entry.expanded_pages.clear()
 			await self.persist(
 				chat_id, message_id, entry.event, entry.lang, entry.tail_seed,
-				link_preview=entry.link_preview,
+				link_preview=entry.link_preview, min_size_mode=entry.min_size_mode,
 			)
 
 	def _render_diff_page(self, entry: _DiffEntry) -> tuple[bytes, int]:
@@ -1313,6 +1443,7 @@ class SingleDiffController:
 					tr,
 					diff_expanded=True,
 					omit_primary_url=entry.link_preview,
+					link_preview=entry.link_preview,
 					show_buttons=entry.show_buttons,
 					diff_page=entry.file_index,
 					diff_total=diff_total,
@@ -1352,6 +1483,7 @@ class SingleDiffController:
 					tr,
 					diff_expanded=False,
 					omit_primary_url=entry.link_preview,
+					link_preview=entry.link_preview,
 					show_buttons=entry.show_buttons,
 				)
 				await _edit_telegram_card(
@@ -1384,7 +1516,7 @@ class SingleDiffController:
 				tr = get_translator(entry.lang)
 				reply_markup = build_event_keyboard(
 					entry.event, tr, diff_expanded=False, omit_primary_url=entry.link_preview,
-					show_buttons=entry.show_buttons,
+					link_preview=entry.link_preview, show_buttons=entry.show_buttons,
 				)
 				await _edit_telegram_card(
 					bot,
@@ -1453,8 +1585,8 @@ def create_diff_router(
 			reply_markup=getattr(msg, "reply_markup", None),
 		)
 		if new_state is None:
-			lang = await db.get_language() if db is not None else DEFAULT_LANGUAGE
-			await query.answer(get_translator(lang).t("cards.actions.diff_expired"))
+			lang = resolve_telegram_language(query)
+			await query.answer(strip_telegram_html(get_translator(lang).t("cards.actions.diff_expired")))
 			return
 		await query.answer()
 
@@ -1473,6 +1605,8 @@ class SentNotification:
 	show_diff: bool = True
 	show_buttons: bool = True
 	mentions: tuple[str, ...] = ()
+	lang: str = DEFAULT_LANGUAGE
+	min_size_mode: str = DEFAULT_CARD_SIZE_MODE
 
 
 class NotificationTransport(Protocol):
@@ -1593,6 +1727,7 @@ class TelegramTransport:
 				event,
 				tr,
 				omit_primary_url=use_preview,
+				link_preview=use_preview,
 				show_diff=can_diff,
 				show_buttons=sub.show_buttons,
 			)
@@ -1654,6 +1789,8 @@ class TelegramTransport:
 				)
 				text, lp_opts = build_link_preview_message(
 					self._preview_store.build_preview_url(token),
+					event=event,
+					tr=tr,
 					mentions=mentions,
 				)
 				return await _call_with_supported_kwargs(
@@ -1714,6 +1851,7 @@ class TelegramTransport:
 				tr.lang,
 				tail_seed,
 				link_preview=use_preview,
+				min_size_mode=preview_min_mode,
 			)
 
 		return SentNotification(
@@ -1725,6 +1863,8 @@ class TelegramTransport:
 			show_diff=can_diff,
 			show_buttons=False if mode == "text" else sub.show_buttons,
 			mentions=tuple(mentions),
+			lang=tr.lang,
+			min_size_mode=min_size_mode,
 		)
 
 	async def edit_photo(
@@ -1740,6 +1880,7 @@ class TelegramTransport:
 			event,
 			tr,
 			omit_primary_url=receipt.link_preview,
+			link_preview=receipt.link_preview,
 			show_diff=receipt.show_diff,
 			show_buttons=receipt.show_buttons,
 		)
@@ -1874,7 +2015,13 @@ class DiscordTransport:
 			return None
 
 		msg_id = str((data or {}).get("id") or "")
-		return SentNotification(transport=self.name, target=sub.target, message_id=msg_id)
+		return SentNotification(
+			transport=self.name,
+			target=sub.target,
+			message_id=msg_id,
+			lang=tr.lang,
+			min_size_mode=min_size_mode,
+		)
 
 	async def edit_photo(
 		self,
@@ -2115,30 +2262,37 @@ class NotificationDispatcher:
 				username, url, platform=event.platform, fallback_url=fallback_url,
 			)
 
-		lang = await self._db.get_language()
-		card_size = await self._db.get_card_size()
-		tr = get_translator(lang)
 		tail_seed = random.randrange(2**31)
-		try:
-			image_bytes = render_event(
-				event, avatars, tail_rng=random.Random(tail_seed), lang=lang, show_diff=False,
-				min_size_mode=card_size,
-			)
-		except Exception as exc:
-			log.exception("Failed to render event card for %s", event.repository)
-			errors.append(f"Render error: {exc}")
-			return [], filtered_count, errors
-
+		rendered_cache: dict[tuple[str, str], bytes] = {}
 		receipts: list[SentNotification] = []
 		for sub in matched:
+			sub_lang = (sub.lang or DEFAULT_LANGUAGE).lower()
+			sub_size = (sub.card_size or DEFAULT_CARD_SIZE_MODE).lower()
+			cache_key = (sub_lang, sub_size)
+			if cache_key not in rendered_cache:
+				try:
+					rendered_cache[cache_key] = render_event(
+						event, avatars, tail_rng=random.Random(tail_seed),
+						lang=sub_lang, show_diff=False, min_size_mode=sub_size,
+					)
+				except Exception as exc:
+					log.exception("Failed to render event card for %s", event.repository)
+					errors.append(f"Render error: {exc}")
+					return [], filtered_count, errors
+
+			image_bytes = rendered_cache[cache_key]
+			tr = get_translator(sub_lang)
 			transport = self._transports[sub.transport]
 			try:
 				receipt = await _call_with_supported_kwargs(
 					transport.send_photo,
 					sub, image_bytes, event, avatars, tr, tail_seed,
-					min_size_mode=card_size,
+					min_size_mode=sub_size,
 				)
 				if receipt is not None:
+					if isinstance(receipt, SentNotification):
+						receipt.lang = sub_lang
+						receipt.min_size_mode = sub_size
 					receipts.append(receipt)
 				else:
 					err_msg = getattr(transport, "last_error", None) or "send returned no receipt"
@@ -2152,7 +2306,7 @@ class NotificationDispatcher:
 
 		if isinstance(event, PullRequestEvent) and event.action == "opened" and event.mergeable is None and receipts:
 			task = asyncio.create_task(
-				self.poll_mergeability_and_update(event, avatars, lang, receipts, min_size_mode=card_size)
+				self.poll_mergeability_and_update(event, avatars, DEFAULT_LANGUAGE, receipts)
 			)
 			self._bg_tasks.add(task)
 			task.add_done_callback(self._bg_tasks.discard)
@@ -2183,19 +2337,23 @@ class NotificationDispatcher:
 				continue
 
 			event.mergeable = mergeable
-			try:
-				updated_bytes = render_event(event, avatars, lang=lang, min_size_mode=min_size_mode)
-			except Exception:
-				log.exception("Failed to re-render PR #%d after mergeability update", event.number)
-				return False
-
-			tr = get_translator(lang)
+			updated_cache: dict[tuple[str, str], bytes] = {}
 			for receipt in receipts:
 				transport = self._transports.get(receipt.transport)
 				if transport is None:
 					continue
+				r_lang = (getattr(receipt, "lang", None) or lang or DEFAULT_LANGUAGE).lower()
+				r_size = (getattr(receipt, "min_size_mode", None) or min_size_mode or DEFAULT_CARD_SIZE_MODE).lower()
+				r_key = (r_lang, r_size)
+				if r_key not in updated_cache:
+					try:
+						updated_cache[r_key] = render_event(event, avatars, lang=r_lang, min_size_mode=r_size)
+					except Exception:
+						log.exception("Failed to re-render PR #%d after mergeability update", event.number)
+						return False
+				tr = get_translator(r_lang)
 				try:
-					await transport.edit_photo(receipt, updated_bytes, event, tr)
+					await transport.edit_photo(receipt, updated_cache[r_key], event, tr)
 				except Exception:
 					log.exception("Failed to edit %s card (msg %s)", receipt.transport, receipt.message_id)
 			return True

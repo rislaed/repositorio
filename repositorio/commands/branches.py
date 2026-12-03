@@ -10,7 +10,7 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from ..database import Database, Repository, Subscription
 from ..filters import split_rule_tokens
-from ..i18n import Translator, get_translator
+from ..i18n import Translator, available_locales, get_translator, get_user_translator, is_valid_language
 from ..transports import VALID_EVENTS, mask_subscription_target
 from ..utils.restrictions import OwnerOnly
 from .filters_ui import format_events_summary, format_rules_summary, validate_and_serialize_cli_rules
@@ -105,7 +105,7 @@ async def resolve_binding_args(
 
 async def _handle_rule_filter_command(message: Message, kind: str) -> None:
 	spec = _RULE_CLI_SPEC[kind]
-	tr = get_translator(await _db.get_language())
+	tr = get_user_translator(message)
 	parts = (message.text or "").split()
 	if len(parts) < 2:
 		await message.answer(tr.t(spec["usage_key"]))
@@ -206,7 +206,7 @@ async def cmd_paths(message: Message):
 @branches_router.message(Command("events"))
 async def cmd_events(message: Message):
 	"""Set or view event filter for a repository or `#sub_id` binding."""
-	tr = get_translator(await _db.get_language())
+	tr = get_user_translator(message)
 	parts = (message.text or "").split()
 	if len(parts) < 2:
 		await message.answer(tr.t("bot.events_usage"))
@@ -260,6 +260,64 @@ async def cmd_events(message: Message):
 				target=escape(mask_subscription_target(target_sub, chat_titles)),
 				id=target_sub.id,
 				events=escape(format_events_summary(events_str)),
+			)
+		)
+	else:
+		await message.answer(tr.t("bot.sub_missing"))
+
+
+@branches_router.message(Command("lang"))
+async def cmd_lang(message: Message):
+	"""View or set notification language for a repository or `#sub_id` binding."""
+	tr = get_user_translator(message)
+	parts = (message.text or "").split()
+	if len(parts) < 2:
+		avail = ", ".join(loc.code for loc in available_locales())
+		await message.answer(tr.t("bot.lang_usage", available=avail))
+		return
+
+	repo, target_sub, rest, error = await resolve_binding_args(_db, parts, message.chat.id, tr)
+	if error:
+		await message.answer(error)
+		return
+
+	chat_titles = await _db.get_chat_titles()
+	if not rest:
+		subs = [target_sub] if target_sub is not None else await _db.get_subscriptions_by_repo_id(repo.id)
+		if not subs:
+			await message.answer(tr.t("bot.branches_no_subs"))
+			return
+		lines = [tr.t("bot.lang_header", repo=escape(repo.full_name))]
+		for sub in subs:
+			sub_tr = get_translator(sub.lang)
+			lines.append(
+				tr.t(
+					"bot.binding_filter_line",
+					id=sub.id,
+					target=escape(mask_subscription_target(sub, chat_titles)),
+					value=escape(f"{sub_tr.label} ({sub_tr.lang})"),
+				)
+			)
+		await message.answer("\n".join(lines))
+		return
+
+	code = rest[0].lower()
+	if not is_valid_language(code):
+		avail = ", ".join(loc.code for loc in available_locales())
+		await message.answer(tr.t("bot.lang_unknown", code=escape(code), available=avail))
+		return
+
+	updated = await _db.update_subscription_lang_by_id(target_sub.id, code)
+	if updated:
+		sub_tr = get_translator(code)
+		await message.answer(
+			tr.t(
+				"bot.lang_binding_updated",
+				repo=escape(repo.full_name),
+				target=escape(mask_subscription_target(target_sub, chat_titles)),
+				id=target_sub.id,
+				label=escape(sub_tr.label),
+				code=escape(sub_tr.lang),
 			)
 		)
 	else:

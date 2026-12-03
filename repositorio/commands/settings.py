@@ -11,9 +11,8 @@ from aiogram import F, Router
 from aiogram.filters import BaseFilter, Command
 from aiogram.types import CallbackQuery, ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
-from ..consts import CARD_SIZE_MODES
 from ..database import Database, Repository, Subscription
-from ..i18n import Translator, available_locales, get_translator, is_valid_language
+from ..i18n import Translator, get_user_translator
 from ..platforms import get_platform
 from ..transports import VALID_EVENTS, build_dry_run_event, mask_subscription_target, parse_discord_webhook_url
 from ..utils.restrictions import OwnerOnly
@@ -26,6 +25,7 @@ from .filters_ui import (
 	handle_filter_callback,
 	handle_pending_rule_input,
 	safe_answer_alert,
+	safe_answer_callback,
 	safe_edit_message,
 	set_batch_session,
 )
@@ -100,66 +100,42 @@ async def _resolve_bot_username(message_or_cb: Message | CallbackQuery) -> str:
 		return "bot"
 
 
-_CARD_SIZE_KEYS: dict[str, str] = {
-	"auto": "bot.cfg_card_size_auto",
-	"4:1": "bot.cfg_card_size_4_1",
-	"3:1": "bot.cfg_card_size_3_1",
-	"tail": "bot.cfg_card_size_tail",
-}
-
-
 def build_settings_home_view(
 	current_lang: str,
 	repo_count: int = 0,
 	sub_count: int = 0,
 	group_count: int = 0,
-	card_size: str = "auto",
 ) -> tuple[str, InlineKeyboardMarkup]:
-	tr = get_translator(current_lang)
+	tr = get_user_translator(current_lang)
 	text = tr.t(
 		"bot.settings_title",
-		label=tr.label,
-		code=tr.lang,
 		repos=repo_count,
 		subs=sub_count,
 	)
-	buttons: list[list[InlineKeyboardButton]] = []
-	for loc in available_locales():
-		prefix = "• " if loc.code == tr.lang else ""
-		suffix = " ✓" if loc.code == tr.lang else ""
-		buttons.append([
+	buttons: list[list[InlineKeyboardButton]] = [
+		[
 			InlineKeyboardButton(
-				text=f"{prefix}{loc.label}{suffix}",
-				callback_data=f"set_lang:{loc.code}",
+				text=tr.t("bot.cfg_btn_repos", count=repo_count, subs=sub_count),
+				callback_data="cfg:repos",
 			)
-		])
-	buttons.append([
-		InlineKeyboardButton(
-			text=tr.t("bot.cfg_btn_repos", count=repo_count, subs=sub_count),
-			callback_data="cfg:repos",
-		)
-	])
-	buttons.append([
-		InlineKeyboardButton(
-			text=tr.t("bot.cfg_btn_groups", count=group_count),
-			callback_data="cfg:groups",
-		),
-		InlineKeyboardButton(
-			text=tr.t("bot.cfg_btn_bindings_multi"),
-			callback_data="cfg:bm:open",
-		),
-	])
-	size_label = tr.t(_CARD_SIZE_KEYS.get(card_size, "bot.cfg_card_size_auto"))
-	buttons.append([
-		InlineKeyboardButton(
-			text=tr.t("bot.cfg_btn_usermap"),
-			callback_data="cfg:umap:open",
-		),
-		InlineKeyboardButton(
-			text=tr.t("bot.cfg_btn_card_size", mode=size_label),
-			callback_data="cfg:cardsize",
-		),
-	])
+		],
+		[
+			InlineKeyboardButton(
+				text=tr.t("bot.cfg_btn_groups", count=group_count),
+				callback_data="cfg:groups",
+			),
+			InlineKeyboardButton(
+				text=tr.t("bot.cfg_btn_bindings_multi"),
+				callback_data="cfg:bm:open",
+			),
+		],
+		[
+			InlineKeyboardButton(
+				text=tr.t("bot.cfg_btn_usermap"),
+				callback_data="cfg:umap:open",
+			),
+		],
+	]
 	return text, InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
@@ -454,7 +430,7 @@ async def build_bindings_multiselect_view(
 @settings_router.message(Command("chat"))
 async def cmd_chat(message: Message):
 	"""Subscribe a Telegram chat (and optional `:thread_id` topic) to a repository."""
-	tr = get_translator(await _db.get_language())
+	tr = get_user_translator(message)
 	parts = (message.text or "").split()
 	if len(parts) < 2:
 		await message.answer(tr.t("bot.chat_usage"))
@@ -510,7 +486,7 @@ async def cmd_chat(message: Message):
 @settings_router.message(Command("linkgroup"))
 async def cmd_linkgroup(message: Message):
 	"""Generate a one-time `@bot HASH` token to link a Telegram group cleanly."""
-	tr = get_translator(await _db.get_language())
+	tr = get_user_translator(message)
 	parts = (message.text or "").split()
 	repo_id: int | None = None
 	if len(parts) >= 2:
@@ -532,7 +508,7 @@ async def cmd_linkgroup(message: Message):
 @settings_router.message(Command("discord"))
 async def cmd_discord(message: Message):
 	"""Bind a Discord webhook URL (image-only push notifications by default) to a repository."""
-	tr = get_translator(await _db.get_language())
+	tr = get_user_translator(message)
 	parts = (message.text or "").split()
 	if len(parts) < 3:
 		await message.answer(tr.t("bot.discord_usage"))
@@ -597,7 +573,7 @@ async def cmd_discord(message: Message):
 @settings_router.message(Command("bindings"))
 async def cmd_bindings(message: Message):
 	"""List Telegram & Discord bindings with batch selection entry point."""
-	tr = get_translator(await _db.get_language())
+	tr = get_user_translator(message)
 	parts = (message.text or "").split()
 	if len(parts) >= 2:
 		full_name = parts[1].strip("/")
@@ -645,7 +621,7 @@ async def cmd_bindings(message: Message):
 @settings_router.message(Command("unbind"))
 async def cmd_unbind(message: Message):
 	"""Remove a Telegram or Discord binding by its subscription ID."""
-	tr = get_translator(await _db.get_language())
+	tr = get_user_translator(message)
 	parts = (message.text or "").split()
 	if len(parts) < 2:
 		await message.answer(tr.t("bot.unbind_usage"))
@@ -700,7 +676,7 @@ async def _apply_usermap_tokens(db: Database, tr: Translator, tokens: list[str])
 @settings_router.message(Command("usermap"))
 async def cmd_usermap(message: Message):
 	"""View, add, or delete `git_login -> @telegram` mention mappings."""
-	tr = get_translator(await _db.get_language())
+	tr = get_user_translator(message)
 	parts = (message.text or "").split()
 	if len(parts) <= 1:
 		text, markup = await build_usermap_view(_db, tr)
@@ -721,7 +697,7 @@ async def msg_dm_pending_usermap(message: Message):
 	_pending_usermap.discard((message.chat.id, user_id))
 	if _db is None:
 		return
-	tr = get_translator(await _db.get_language())
+	tr = get_user_translator(message)
 	raw = (message.text or "").strip()
 	if raw.lower() in ("/cancel", "cancel"):
 		await message.answer(tr.t("bot.filter_input_cancelled"))
@@ -737,7 +713,7 @@ async def msg_dm_pending_usermap(message: Message):
 @settings_router.message(Command("status"))
 async def cmd_status(message: Message):
 	"""Show bot status: active language, connected repos, active bindings by transport."""
-	tr = get_translator(await _db.get_language())
+	tr = get_user_translator(message)
 	repos = await _db.list_repositories()
 	all_subs = await _db.get_all_subscriptions()
 	groups = await _db.list_linked_groups()
@@ -775,46 +751,24 @@ async def cmd_status(message: Message):
 	await message.answer("\n".join(lines))
 
 
-async def _build_home_view_from_db(db: Database, lang: str | None = None) -> tuple[str, InlineKeyboardMarkup]:
-	current_lang = lang or await db.get_language()
+async def _build_home_view_from_db(db: Database, lang: str) -> tuple[str, InlineKeyboardMarkup]:
 	repos = await db.list_repositories()
 	all_subs = await db.get_all_subscriptions()
 	groups = await db.list_linked_groups()
-	card_size = await db.get_card_size()
 	return build_settings_home_view(
-		current_lang,
+		lang,
 		repo_count=len(repos),
 		sub_count=len(all_subs),
 		group_count=len(groups),
-		card_size=card_size,
 	)
 
 
 @settings_router.message(Command("settings"))
 async def cmd_settings(message: Message):
-	"""Show interactive DM settings menu (language, repositories, groups, and bindings)."""
-	text, markup = await _build_home_view_from_db(_db)
+	"""Show interactive DM settings menu (repositories, groups, usermap, and bindings)."""
+	tr = get_user_translator(message)
+	text, markup = await _build_home_view_from_db(_db, tr.lang)
 	await message.answer(text, reply_markup=markup)
-
-
-@settings_router.message(Command("lang"))
-async def cmd_lang(message: Message):
-	"""Quick command to view or switch language: `/lang [code]`."""
-	parts = (message.text or "").split()
-	if len(parts) < 2:
-		await cmd_settings(message)
-		return
-
-	code = parts[1].lower()
-	if not is_valid_language(code):
-		tr = get_translator(await _db.get_language())
-		avail = ", ".join(loc.code for loc in available_locales())
-		await message.answer(tr.t("bot.lang_unknown", code=escape(code), available=avail))
-		return
-
-	await _db.set_language(code)
-	tr = get_translator(code)
-	await message.answer(tr.t("bot.lang_updated", label=tr.label, code=tr.lang))
 
 
 @settings_router.message(HasPendingRuleInput("cfg"))
@@ -832,7 +786,7 @@ async def msg_dm_pending_manual_repo(message: Message):
 	if not platform or _db is None:
 		return
 
-	tr = get_translator(await _db.get_language())
+	tr = get_user_translator(message)
 	raw = (message.text or "").strip()
 	if raw.lower() in ("/cancel", "cancel"):
 		await message.answer(tr.t("bot.filter_input_cancelled"))
@@ -858,22 +812,6 @@ async def msg_dm_pending_manual_repo(message: Message):
 	)
 
 
-@settings_router.callback_query(F.data.startswith("set_lang:"))
-async def cb_set_language(callback: CallbackQuery):
-	"""Handle inline language selection button inside /settings."""
-	code = (callback.data or "").split(":", 1)[1].lower()
-	if not is_valid_language(code):
-		await callback.answer("Unknown language", show_alert=True)
-		return
-
-	await _db.set_language(code)
-	text, markup = await _build_home_view_from_db(_db, code)
-	tr = get_translator(code)
-	if callback.message:
-		await safe_edit_message(callback.message, text, markup)
-	await callback.answer(tr.t("bot.lang_updated", label=tr.label, code=tr.lang))
-
-
 @settings_router.callback_query(F.data.startswith("cfg:"))
 async def cb_settings_navigation(callback: CallbackQuery):
 	"""Handle interactive DM settings navigation, hierarchical repo browser, and batch edits."""
@@ -881,8 +819,8 @@ async def cb_settings_navigation(callback: CallbackQuery):
 	parts = data.split(":")
 	action = parts[1] if len(parts) > 1 else "home"
 
-	lang = await _db.get_language()
-	tr = get_translator(lang)
+	tr = get_user_translator(callback)
+	lang = tr.lang
 	msg = callback.message
 	chat_id = msg.chat.id if msg else 0
 	user_id = callback.from_user.id if callback.from_user else 0
@@ -895,18 +833,6 @@ async def cb_settings_navigation(callback: CallbackQuery):
 		if msg:
 			await safe_edit_message(msg, text, markup)
 		await callback.answer()
-		return
-
-	if action == "cardsize":
-		cur_mode = await _db.get_card_size()
-		idx = CARD_SIZE_MODES.index(cur_mode) if cur_mode in CARD_SIZE_MODES else 0
-		next_mode = CARD_SIZE_MODES[(idx + 1) % len(CARD_SIZE_MODES)]
-		await _db.set_card_size(next_mode)
-		text, markup = await _build_home_view_from_db(_db, lang)
-		if msg:
-			await safe_edit_message(msg, text, markup)
-		size_label = tr.t(_CARD_SIZE_KEYS.get(next_mode, "bot.cfg_card_size_auto"))
-		await callback.answer(tr.t("bot.cfg_btn_card_size", mode=size_label))
 		return
 
 	if action == "repos":
@@ -936,7 +862,7 @@ async def cb_settings_navigation(callback: CallbackQuery):
 			all_subs = await _db.get_all_subscriptions()
 			sub_ids = [s.id for r, s in all_subs if r.id in state.selected_repo_ids]
 			if not sub_ids:
-				await callback.answer(tr.t("bot.batch_no_bindings_in_repos"), show_alert=True)
+				await safe_answer_callback(callback, tr.t("bot.batch_no_bindings_in_repos"), show_alert=True)
 				return
 			set_batch_session(chat_id, user_id, "cfg", sub_ids, back_cb="cfg:rb:back")
 			pairs = await _db.get_subscriptions_by_ids(sub_ids)
@@ -969,7 +895,7 @@ async def cb_settings_navigation(callback: CallbackQuery):
 		repo_id = _safe_int(parts[2])
 		repo = await _db.get_repository_by_id(repo_id) if repo_id is not None else None
 		if repo is None:
-			await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
 			return
 		markup = InlineKeyboardMarkup(inline_keyboard=[[
 			InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data=f"cfg:repo:{repo.id}")
@@ -987,7 +913,7 @@ async def cb_settings_navigation(callback: CallbackQuery):
 		repo_id = _safe_int(parts[2])
 		subs = await _db.get_subscriptions_by_repo_id(repo_id) if repo_id is not None else []
 		if not subs:
-			await callback.answer(tr.t("bot.batch_empty"), show_alert=True)
+			await safe_answer_callback(callback, tr.t("bot.batch_empty"), show_alert=True)
 			return
 		sub_ids = [s.id for s in subs]
 		back_cb = f"cfg:repo:{repo_id}"
@@ -1006,7 +932,7 @@ async def cb_settings_navigation(callback: CallbackQuery):
 		repo_id = _safe_int(parts[2])
 		repo = await _db.get_repository_by_id(repo_id) if repo_id is not None else None
 		if repo is None:
-			await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
 			return
 		text, markup = await build_repo_detail_view(_db, repo, tr)
 		if msg:
@@ -1048,7 +974,7 @@ async def cb_settings_navigation(callback: CallbackQuery):
 			else None
 		)
 		if view is None:
-			await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
 			return
 		if msg:
 			await safe_edit_message(msg, view[0], view[1])
@@ -1059,7 +985,7 @@ async def cb_settings_navigation(callback: CallbackQuery):
 		state = get_browser_state(chat_id, user_id, "cfg_grp")
 		grp_chat_id = state.target_chat_id
 		if grp_chat_id is None:
-			await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
 			return
 		if len(parts) >= 3 and parts[2] == "back":
 			view = await build_group_detail_view(
@@ -1081,7 +1007,7 @@ async def cb_settings_navigation(callback: CallbackQuery):
 			return
 		if result == "go":
 			if not state.selected_repo_ids:
-				await callback.answer(tr.t("bot.batch_empty"), show_alert=True)
+				await safe_answer_callback(callback, tr.t("bot.batch_empty"), show_alert=True)
 				return
 			bound_pairs = await _db.get_subscriptions_for_chat(grp_chat_id)
 			bound_by_repo = {r.id: s.id for r, s in bound_pairs}
@@ -1110,7 +1036,7 @@ async def cb_settings_navigation(callback: CallbackQuery):
 		repo_id = _safe_int(parts[3])
 		repo = await _db.get_repository_by_id(repo_id) if repo_id is not None else None
 		if grp_chat_id is None or repo is None:
-			await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
 			return
 		grp = await _db.get_linked_group(grp_chat_id)
 		grp_label = grp.title if grp else ""
@@ -1122,26 +1048,26 @@ async def cb_settings_navigation(callback: CallbackQuery):
 				pair[0], pair[1], tr, prefix="cfg", back_cb=f"cfg:grp:{grp_chat_id}", chat_titles=chat_titles,
 			)
 			await safe_edit_message(msg, text, markup)
-		await callback.answer(tr.t("bot.cfg_bound_here", id=sub_id))
+		await safe_answer_callback(callback, tr.t("bot.cfg_bound_here", id=sub_id))
 		return
 
 	if action == "grp_unlink" and len(parts) >= 3:
 		grp_chat_id = _safe_int(parts[2])
 		if grp_chat_id is None:
-			await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
 			return
 		await _db.remove_linked_group(grp_chat_id)
 		text, markup = await build_groups_menu_view(_db, tr)
 		if msg:
 			await safe_edit_message(msg, text, markup)
-		await callback.answer(tr.t("bot.cfg_group_unlinked"))
+		await safe_answer_callback(callback, tr.t("bot.cfg_group_unlinked"))
 		return
 
 	if action == "bind_here" and len(parts) >= 3:
 		repo_id = _safe_int(parts[2])
 		repo = await _db.get_repository_by_id(repo_id) if repo_id is not None else None
 		if repo is None or msg is None:
-			await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
 			return
 		thread_id, thread_title = extract_topic_info(msg)
 		chat_label = extract_chat_label(msg.chat)
@@ -1160,14 +1086,14 @@ async def cb_settings_navigation(callback: CallbackQuery):
 			chat_titles = await _db.get_chat_titles()
 			text, markup = build_binding_detail_view(pair[0], pair[1], tr, prefix="cfg", chat_titles=chat_titles)
 			await safe_edit_message(msg, text, markup)
-		await callback.answer(tr.t("bot.cfg_bound_here", id=sub_id))
+		await safe_answer_callback(callback, tr.t("bot.cfg_bound_here", id=sub_id))
 		return
 
 	if action == "sub" and len(parts) >= 3:
 		sub_id = _safe_int(parts[2])
 		pair = await _db.get_subscription_by_id(sub_id) if sub_id is not None else None
 		if pair is None:
-			await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
 			return
 		chat_titles = await _db.get_chat_titles()
 		text, markup = build_binding_detail_view(pair[0], pair[1], tr, prefix="cfg", chat_titles=chat_titles)
@@ -1180,7 +1106,7 @@ async def cb_settings_navigation(callback: CallbackQuery):
 		sub_id = _safe_int(parts[2])
 		pair = await _db.get_subscription_by_id(sub_id) if sub_id is not None else None
 		if pair is None:
-			await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
 			return
 		repo, sub = pair
 		chat_titles = await _db.get_chat_titles()
@@ -1203,7 +1129,7 @@ async def cb_settings_navigation(callback: CallbackQuery):
 		sub_id = _safe_int(parts[2])
 		pair = await _db.get_subscription_by_id(sub_id) if sub_id is not None else None
 		if pair is None:
-			await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
 			return
 		repo, _ = pair
 		await _db.remove_subscription_by_id(sub_id)
@@ -1214,7 +1140,7 @@ async def cb_settings_navigation(callback: CallbackQuery):
 			else:
 				text, markup = await build_repos_menu_view(_db, tr, chat_id=chat_id, user_id=user_id, reset_browser=False)
 			await safe_edit_message(msg, text, markup)
-		await callback.answer(tr.t("bot.cfg_unbound", id=sub_id))
+		await safe_answer_callback(callback, tr.t("bot.cfg_unbound", id=sub_id))
 		return
 
 	await callback.answer()
@@ -1246,9 +1172,9 @@ async def _handle_usermap_callback(
 			text, markup = await build_usermap_view(_db, tr)
 			if msg:
 				await safe_edit_message(msg, text, markup)
-			await callback.answer(tr.t("bot.usermap_removed", git=git_login))
+			await safe_answer_callback(callback, tr.t("bot.usermap_removed", git=git_login))
 			return
-		await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+		await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
 		return
 
 	text, markup = await build_usermap_view(_db, tr)
@@ -1263,12 +1189,12 @@ async def _handle_test_delivery_callback(
 	tr: Translator,
 ) -> None:
 	if _dispatcher is None:
-		await callback.answer(tr.t("bot.cfg_test_no_dispatcher"), show_alert=True)
+		await safe_answer_callback(callback, tr.t("bot.cfg_test_no_dispatcher"), show_alert=True)
 		return
 	repo_id = _safe_int(parts[2])
 	repo = await _db.get_repository_by_id(repo_id) if repo_id is not None else None
 	if repo is None:
-		await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+		await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
 		return
 
 	subs = await _db.get_subscriptions_by_repo_id(repo.id)
@@ -1328,7 +1254,7 @@ async def _handle_bindings_multi_callback(
 	elif sub_act == "go":
 		sub_ids = sorted(state.selected_repo_ids)
 		if not sub_ids:
-			await callback.answer(tr.t("bot.batch_empty"), show_alert=True)
+			await safe_answer_callback(callback, tr.t("bot.batch_empty"), show_alert=True)
 			return
 		set_batch_session(chat_id, user_id, "cfg", sub_ids, back_cb="cfg:bm:back")
 		pairs = await _db.get_subscriptions_by_ids(sub_ids)
@@ -1418,7 +1344,7 @@ async def _handle_remote_add_callback(
 	elif sub_act == "one" and len(parts) >= 4:
 		item_idx = _safe_int(parts[3])
 		if item_idx is None or not (0 <= item_idx < len(state.remote_items)):
-			await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
 			return
 		plat, fn = state.remote_items[item_idx]
 		existing = await _db.get_repository_by_platform(plat, fn)
@@ -1442,20 +1368,20 @@ async def _handle_remote_add_callback(
 					tr.t("bot.add_webhook_failed", platform=plat, error=escape(str(exc))),
 					fallback_markup,
 				)
-			await callback.answer(f"Webhook error: {exc}"[:180], show_alert=True)
+			await safe_answer_callback(callback, f"Webhook error: {exc}", show_alert=True)
 			return
 		if ok:
 			repo = await _db.get_repository_by_platform(plat, fn)
 			if repo is not None and msg:
 				text, markup = await build_repo_detail_view(_db, repo, tr)
 				await safe_edit_message(msg, text, markup)
-			await callback.answer(tr.t("bot.add_remote_one_ok", name=split_repo_owner(fn)[1], id=info))
+			await safe_answer_callback(callback, tr.t("bot.add_remote_one_ok", name=split_repo_owner(fn)[1], id=info))
 			return
 	elif sub_act == "org" and len(parts) >= 5:
 		o_idx = _safe_int(parts[3])
 		plat = parts[4].lower()
 		if o_idx is None or not (0 <= o_idx < len(state.owners)):
-			await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
 			return
 		org_target = f"{state.owners[o_idx]}/*"
 		existing = await _db.get_repository_by_platform(plat, org_target)
@@ -1479,19 +1405,19 @@ async def _handle_remote_add_callback(
 					tr.t("bot.add_webhook_failed", platform=plat, error=escape(str(exc))),
 					fallback_markup,
 				)
-			await callback.answer(f"Webhook error: {exc}"[:180], show_alert=True)
+			await safe_answer_callback(callback, f"Webhook error: {exc}", show_alert=True)
 			return
 		if ok:
 			repo = await _db.get_repository_by_platform(plat, org_target)
 			if repo is not None and msg:
 				text, markup = await build_repo_detail_view(_db, repo, tr)
 				await safe_edit_message(msg, text, markup)
-			await callback.answer(tr.t("bot.add_remote_one_ok", name=org_target, id=info))
+			await safe_answer_callback(callback, tr.t("bot.add_remote_one_ok", name=org_target, id=info))
 			return
 	elif sub_act == "go":
 		indices = sorted(state.selected_remote_indices)
 		if not indices:
-			await callback.answer(tr.t("bot.batch_empty"), show_alert=True)
+			await safe_answer_callback(callback, tr.t("bot.batch_empty"), show_alert=True)
 			return
 		added = 0
 		failed = 0
@@ -1511,7 +1437,7 @@ async def _handle_remote_add_callback(
 		text, markup = await build_repos_menu_view(_db, tr, chat_id=chat_id, user_id=user_id, reset_browser=True)
 		if msg:
 			await safe_edit_message(msg, text, markup)
-		await callback.answer(tr.t("bot.add_remote_batch_done", added=added, failed=failed), show_alert=(failed > 0))
+		await safe_answer_callback(callback, tr.t("bot.add_remote_batch_done", added=added, failed=failed), show_alert=(failed > 0))
 		return
 
 	existing = await _db.list_repositories()
@@ -1548,7 +1474,7 @@ async def _handle_manual_add_callback(
 		plat = parts[3].lower()
 		adapter = get_platform(plat)
 		if adapter is None:
-			await callback.answer(tr.t("bot.cfg_missing_item"), show_alert=True)
+			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
 			return
 		_pending_manual_platforms[(chat_id, user_id)] = adapter.name
 		if msg:
@@ -1562,7 +1488,7 @@ async def _handle_manual_add_callback(
 	if sub_act == "fallback":
 		pending = _pending_manual_targets.pop((chat_id, user_id), None)
 		if pending is None:
-			await callback.answer(tr.t("bot.batch_expired"), show_alert=True)
+			await safe_answer_callback(callback, tr.t("bot.batch_expired"), show_alert=True)
 			return
 		plat, target = pending
 		ok, res = await install_repo_manual(_db, plat, target, chat_id)
@@ -1579,7 +1505,7 @@ async def _handle_manual_add_callback(
 					)
 				await callback.answer()
 				return
-			await callback.answer(str(res), show_alert=True)
+			await safe_answer_callback(callback, str(res), show_alert=True)
 			return
 		repo = res
 		markup = InlineKeyboardMarkup(inline_keyboard=[[

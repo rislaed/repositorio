@@ -286,22 +286,22 @@ async def test_database_crud_and_case_insensitive_lookup(tmp_path):
 		assert found.id == repo_id
 		assert found.webhook_secret == "secret123"
 
-		await db.add_subscription(repo_id, -10012345)
+		sub_id = await db.add_subscription(repo_id, -10012345)
 		await db.update_subscription_branches(repo_id, -10012345, "feature-*")
 		await db.update_subscription_events(repo_id, -10012345, json.dumps(["push", "release"]))
+		await db.update_subscription_lang_by_id(sub_id, "ru")
+		await db.update_subscription_card_size_by_id(sub_id, "3:1")
 
 		subs = await db.get_subscriptions_for_repo("rislaed/repositorio")
 		assert len(subs) == 1
 		assert subs[0].branch_filter == "feature-*"
 		assert json.loads(subs[0].events) == ["push", "release"]
+		assert subs[0].lang == "ru"
+		assert subs[0].card_size == "3:1"
 
 		removed = await db.remove_repository("rislaed/repositorio")
 		assert removed is not None
 		assert await db.get_subscriptions_for_repo("rislaed/repositorio") == []
-
-		assert await db.get_language() == "en"
-		await db.set_language("ru")
-		assert await db.get_language() == "ru"
 	finally:
 		await db.close()
 
@@ -1898,28 +1898,45 @@ async def test_telegram_link_preview_mode_and_opengraph_routes(tmp_path):
 
 		chat_id, text, lp_opts, markup = sent_msgs[0]
 		assert chat_id == -100555
-		assert "&#8288;" in text
+		assert text == (
+			'<a href="https://github.com/rislaed/repositorio/tree/main">main</a> '
+			'(<a href="https://github.com/rislaed/repositorio/compare/1111111...2222222">1111111...2222222</a>)'
+		)
 		assert lp_opts.prefer_large_media is True
 		assert lp_opts.show_above_text is True
 		assert lp_opts.url.startswith("https://repositorio.inner-core.org/p/")
-		assert markup.inline_keyboard[0][-1].callback_data == DIFF_TOGGLE_CALLBACK_DATA
+		assert len(markup.inline_keyboard) == 1
+		assert len(markup.inline_keyboard[0]) == 1
+		assert markup.inline_keyboard[0][0].callback_data == DIFF_TOGGLE_CALLBACK_DATA
 		primary_url = build_event_url(ev)
 		assert primary_url == "https://github.com/rislaed/repositorio/commit/2222222"
 		normal_markup = build_event_keyboard(ev, Translator("en"))
 		assert any(b.url == primary_url for r in normal_markup.inline_keyboard for b in r)
-		assert not any(b.url == primary_url for r in markup.inline_keyboard for b in r)
+		# Non-diff events have no inline keyboard in link_preview mode while retaining normal buttons otherwise
+		multi_push = PushEvent(
+			repository="rislaed/repositorio", platform="github", branch="main", forced=False,
+			before_sha="1111111", after_sha="2222222",
+			commits=[
+				CommitInfo(sha="2222222", message="a", author=UserInfo("rislaed", "RislaeD", "")),
+				CommitInfo(sha="3333333", message="b", author=UserInfo("rislaed", "RislaeD", "")),
+			],
+			sender=UserInfo("rislaed", "RislaeD", ""),
+		)
+		assert build_event_keyboard(multi_push, Translator("en"), link_preview=True) is None
+		assert build_event_keyboard(multi_push, Translator("en"), link_preview=False) is not None
 
 		token = lp_opts.url.rsplit("/p/", 1)[1]
 
-		# 3. Single-diff toggle in link_preview mode edits message text with fresh preview URL
+		# 3. Single-diff toggle in link_preview mode edits message text with fresh preview URL and 1-row controls
 		fake_bot = FakeBot()
 		assert await diff_ctrl.toggle(fake_bot, -100555, 321) is True
 		assert len(edited_msgs) == 1
 		assert edited_msgs[0][3].url != lp_opts.url
+		assert len(edited_msgs[0][4].inline_keyboard) == 1
 		await asyncio.sleep(0.14)
 		assert len(edited_msgs) == 2
 
-		# 4. Verify OpenGraph HTML for crawlers, 302 redirect for browsers, and PNG HTTP endpoints
+		# 4. Verify OpenGraph HTML (single-line title without og:site_name), 302 redirect, and PNG HTTP endpoints
 		app = create_webhook_app(db, dispatcher, preview_store=store)
 		async with TestClient(TestServer(app)) as client:
 			og_resp = await client.get(f"/p/{token}", headers={"User-Agent": "TelegramBot (like TwitterBot)"})
@@ -1930,9 +1947,8 @@ async def test_telegram_link_preview_mode_and_opengraph_routes(tmp_path):
 			assert 'property="og:image:width"' in og_html
 			assert 'property="og:image:height"' in og_html
 			assert f'<meta property="og:url" content="https://repositorio.inner-core.org/p/{token}"' in og_html
-			assert '<meta property="og:site_name" content="Repositorio"' in og_html
+			assert 'property="og:site_name"' not in og_html
 			assert '<meta property="og:title" content="feat: link preview (2222222)"' in og_html
-			assert '<meta property="og:description" content="feat: link preview (2222222)"' in og_html
 			assert f'<meta property="og:image:secure_url" content="https://repositorio.inner-core.org/p/{token}.png"' in og_html
 			assert '<meta name="twitter:title" content="feat: link preview (2222222)"' in og_html
 			assert "<title>feat: link preview (2222222)</title>" in og_html
@@ -2932,42 +2948,185 @@ def test_ci_canceled_draft_pr_prerelease_and_ru_plurals():
 
 
 @pytest.mark.asyncio
-async def test_card_size_setting_auto_default_and_cycle(tmp_path):
-	"""Default card size is unconstrained 'auto' and cycles via cfg:cardsize."""
-	from repositorio.commands import settings as settings_cmd
+async def test_per_binding_lang_card_size_telegram_ui_and_plain_toasts(tmp_path):
+	"""Language & card_size live per binding (not globally), UI follows Telegram user language, and toasts strip HTML."""
+	import aiosqlite
+	import io
+	from PIL import Image
+	from repositorio.commands import branches as branches_cmd, filters_ui, settings as settings_cmd
+	from repositorio.events import CommitInfo, PushEvent, UserInfo
+	from repositorio.i18n import get_translator, resolve_telegram_language
+	from repositorio.transports import NotificationDispatcher, SentNotification
+	from repositorio.utils.avatars import AvatarCache
+	from repositorio.utils.text import strip_telegram_html
 
-	db = Database(tmp_path / "card_size.db")
-	await db.initialize()
-	old_db = settings_cmd._db
-	settings_cmd.set_database(db)
+	assert strip_telegram_html("✅ Язык переключён на 🇷🇺 Русский (<code>ru</code>)") == "✅ Язык переключён на 🇷🇺 Русский (ru)"
+	assert resolve_telegram_language(SimpleNamespace(from_user=SimpleNamespace(language_code="ru-RU"))) == "ru"
+	assert resolve_telegram_language(SimpleNamespace(from_user=SimpleNamespace(language_code="fr-FR"))) == "en"
+
+	# Verify legacy settings backfill when migrating an older subscriptions table
+	legacy_path = tmp_path / "legacy.db"
+	async with aiosqlite.connect(legacy_path) as raw_conn:
+		await raw_conn.executescript("""
+			CREATE TABLE repositories (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				platform TEXT NOT NULL,
+				full_name TEXT NOT NULL,
+				webhook_id TEXT,
+				webhook_secret TEXT NOT NULL
+			);
+			CREATE TABLE subscriptions (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				repo_id INTEGER NOT NULL,
+				transport TEXT NOT NULL DEFAULT 'telegram',
+				target TEXT NOT NULL,
+				label TEXT NOT NULL DEFAULT '',
+				events TEXT NOT NULL DEFAULT 'all',
+				branch_filter TEXT NOT NULL DEFAULT '*'
+			);
+			CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+			INSERT INTO settings (key, value) VALUES ('language', 'ru'), ('card_size', '3:1');
+			INSERT INTO repositories (platform, full_name, webhook_id, webhook_secret) VALUES ('github', 'org/legacy', '1', 'sec');
+			INSERT INTO subscriptions (repo_id, transport, target) VALUES (1, 'telegram', '-100555');
+		""")
+		await raw_conn.commit()
+	legacy_db = Database(legacy_path)
+	await legacy_db.initialize()
 	try:
-		assert await db.get_card_size() == "auto"
+		migrated_subs = await legacy_db.get_subscriptions_for_repo("org/legacy")
+		assert len(migrated_subs) == 1
+		assert migrated_subs[0].lang == "ru"
+		assert migrated_subs[0].card_size == "3:1"
+	finally:
+		await legacy_db.close()
+
+	db = Database(tmp_path / "per_binding.db")
+	await db.initialize()
+	old_settings_db = settings_cmd._db
+	old_branches_db = branches_cmd._db
+	settings_cmd.set_database(db)
+	branches_cmd.set_database(db)
+	try:
+		repo_id = await db.add_repository("github", "org/multi", "w1", "sec")
+		tg_id = await db.add_subscription(repo_id, -100111, transport="telegram")
+		dc_id = await db.add_subscription(
+			repo_id, "https://discord.com/api/webhooks/111/tok", transport="discord",
+		)
+
+		tg_pair = await db.get_subscription_by_id(tg_id)
+		dc_pair = await db.get_subscription_by_id(dc_id)
+		assert tg_pair is not None and dc_pair is not None
+		assert tg_pair[1].lang == "en" and tg_pair[1].card_size == "auto"
+		assert dc_pair[1].lang == "en" and dc_pair[1].card_size == "auto"
 
 		edits = []
 		answers = []
+		msg_replies = []
 
 		class FakeMsg:
 			chat = SimpleNamespace(id=2085149796)
-			from_user = SimpleNamespace(id=2085149796)
+			from_user = SimpleNamespace(id=2085149796, language_code="ru")
 
 			async def edit_text(self, text: str, reply_markup=None):
 				edits.append((text, reply_markup))
 
+			async def answer(self, text: str, **kwargs):
+				msg_replies.append(text)
+
 		class FakeCb:
-			data = "cfg:cardsize"
-			message = FakeMsg()
-			from_user = SimpleNamespace(id=2085149796)
+			def __init__(self, data: str, lang_code: str = "ru"):
+				self.data = data
+				self.message = FakeMsg()
+				self.from_user = SimpleNamespace(id=2085149796, language_code=lang_code)
 
 			async def answer(self, text: str = "", show_alert: bool = False):
-				answers.append(text)
+				answers.append((text, show_alert))
 
+		# Home /settings menu no longer exposes global set_lang or cfg:cardsize
+		await settings_cmd.cb_settings_navigation(FakeCb("cfg:home", "ru"))
+		home_text, home_markup = edits[-1]
+		home_cbs = [b.callback_data for r in home_markup.inline_keyboard for b in r]
+		assert "Настройки Repositorio" in home_text
+		assert "cfg:cardsize" not in home_cbs
+		assert not any((cb or "").startswith("set_lang:") for cb in home_cbs)
+
+		# English user opens same home menu and gets English UI via Telegram language_code
+		await settings_cmd.cb_settings_navigation(FakeCb("cfg:home", "en"))
+		assert "Repositorio Settings" in edits[-1][0]
+
+		# Per-binding card_size & language cycling works on both Telegram and Discord bindings
 		for expected in ("4:1", "3:1", "tail", "auto"):
-			await settings_cmd.cb_settings_navigation(FakeCb())
-			assert await db.get_card_size() == expected
-			cbs = [b.callback_data for r in edits[-1][1].inline_keyboard for b in r]
-			assert "cfg:cardsize" in cbs
+			await settings_cmd.cb_settings_navigation(FakeCb(f"cfg:csz:{dc_id}", "ru"))
+			pair_now = await db.get_subscription_by_id(dc_id)
+			assert pair_now is not None and pair_now[1].card_size == expected
+		await settings_cmd.cb_settings_navigation(FakeCb(f"cfg:csz:{dc_id}", "ru"))  # -> 4:1
+		await settings_cmd.cb_settings_navigation(FakeCb(f"cfg:lng:{tg_id}", "ru"))  # en -> ru
+		tg_after = (await db.get_subscription_by_id(tg_id))[1]
+		dc_after = (await db.get_subscription_by_id(dc_id))[1]
+		assert tg_after.lang == "ru" and tg_after.card_size == "auto"
+		assert dc_after.lang == "en" and dc_after.card_size == "4:1"
+
+		# Usermap deletion toast strips <code> HTML tags
+		await db.set_user_mapping("alice", "@alice_tg")
+		await settings_cmd.cb_settings_navigation(FakeCb("cfg:umap:del:0", "ru"))
+		assert "<code>" not in answers[-1][0]
+		assert "alice" in answers[-1][0]
+
+		# CLI /lang updates a specific binding
+		class FakeCmdMsg(FakeMsg):
+			text = f"/lang #{dc_id} ru"
+		await branches_cmd.cmd_lang(FakeCmdMsg())
+		assert (await db.get_subscription_by_id(dc_id))[1].lang == "ru"
+		await settings_cmd.cb_settings_navigation(FakeCb(f"cfg:lng:{dc_id}", "ru"))  # back to en
+
+		# Multi-binding dispatch renders each binding with its own lang & card_size
+		await db.update_subscription_card_size_by_id(tg_id, "tail")  # tg: ru + tail
+		await db.update_subscription_card_size_by_id(dc_id, "auto")  # dc: en + auto
+		delivered_specs: list[tuple[str, str, str, int, int]] = []
+
+		class DummyTransport:
+			def __init__(self, name: str):
+				self.name = name
+				self.last_error = None
+
+			async def send_photo(self, sub, image_bytes, event, avatars, tr_arg, tail_seed, **kwargs):
+				with Image.open(io.BytesIO(image_bytes)) as im:
+					delivered_specs.append((self.name, tr_arg.lang, kwargs.get("min_size_mode", ""), im.width, im.height))
+				return SentNotification(transport=self.name, target=sub.target, message_id="1")
+
+			async def edit_photo(self, receipt, image_bytes, event, tr_arg):
+				pass
+
+		disp = NotificationDispatcher(
+			db=db,
+			avatar_cache=AvatarCache(),
+			transports={"telegram": DummyTransport("telegram"), "discord": DummyTransport("discord")},
+		)
+		event = PushEvent(
+			repository="org/multi", platform="github", branch="main", forced=False,
+			before_sha="0" * 40, after_sha="1" * 40,
+			commits=[CommitInfo(sha="1" * 40, message="short commit", author=UserInfo("alice", "Alice", ""))],
+			sender=UserInfo("alice", "Alice", ""),
+		)
+		receipts = await disp.dispatch(event)
+		assert len(receipts) == 2
+		by_name = {name: (lang_v, sz_v, w, h) for name, lang_v, sz_v, w, h in delivered_specs}
+		assert by_name["telegram"][0] == "ru" and by_name["telegram"][1] == "tail"
+		assert by_name["discord"][0] == "en" and by_name["discord"][1] == "auto"
+		assert by_name["discord"][3] < by_name["telegram"][3]
+
+		# Batch edit updates language and card_size uniformly across all selected bindings
+		filters_ui.set_batch_session(2085149796, 2085149796, "cfg", [tg_id, dc_id], back_cb="cfg:repos")
+		await settings_cmd.cb_settings_navigation(FakeCb("cfg:m:lng", "ru"))  # first is tg (ru) -> cycles to en
+		await settings_cmd.cb_settings_navigation(FakeCb("cfg:m:csz", "ru"))  # first is tg (tail) -> cycles to auto
+		assert (await db.get_subscription_by_id(tg_id))[1].lang == "en"
+		assert (await db.get_subscription_by_id(dc_id))[1].lang == "en"
+		assert (await db.get_subscription_by_id(tg_id))[1].card_size == "auto"
+		assert (await db.get_subscription_by_id(dc_id))[1].card_size == "auto"
 	finally:
-		settings_cmd.set_database(old_db)
+		filters_ui.clear_ui_state()
+		settings_cmd.set_database(old_settings_db)
+		branches_cmd.set_database(old_branches_db)
 		await db.close()
 
 
@@ -2985,7 +3144,6 @@ async def test_per_binding_test_delivery_and_discord_error_reporting(tmp_path):
 
 	db = Database(tmp_path / "subtest.db")
 	await db.initialize()
-	await db.set_language("ru")
 	tr = get_translator("ru")
 
 	repo_id = await db.add_repository("github", "org/demo", "h_demo", "sec")
@@ -3070,7 +3228,7 @@ async def test_per_binding_test_delivery_and_discord_error_reporting(tmp_path):
 
 		class FakeMsg:
 			chat = SimpleNamespace(id=2085149796)
-			from_user = SimpleNamespace(id=2085149796)
+			from_user = SimpleNamespace(id=2085149796, language_code="ru")
 
 			async def answer(self, text: str, **kwargs):
 				answers.append((text, False))
@@ -3079,7 +3237,7 @@ async def test_per_binding_test_delivery_and_discord_error_reporting(tmp_path):
 			def __init__(self, data: str):
 				self.data = data
 				self.message = FakeMsg()
-				self.from_user = SimpleNamespace(id=2085149796)
+				self.from_user = SimpleNamespace(id=2085149796, language_code="ru")
 
 			async def answer(self, text: str = "", show_alert: bool = False):
 				answers.append((text, show_alert))

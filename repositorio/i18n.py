@@ -52,6 +52,36 @@ def is_valid_language(lang: str) -> bool:
 	return lang.lower() in _get_locales()
 
 
+def resolve_telegram_language(
+	source: object | None = None,
+	*,
+	fallback: str = DEFAULT_LANGUAGE,
+) -> str:
+	"""Resolve UI language from Telegram `from_user.language_code` with safe locale fallback."""
+	locales = _get_locales()
+	fb = (fallback or DEFAULT_LANGUAGE).strip().lower()
+	resolved_fallback = fb if fb in locales else DEFAULT_LANGUAGE
+
+	if isinstance(source, str):
+		raw = source
+	else:
+		user = getattr(source, "from_user", None)
+		if user is None:
+			user = source
+		raw = getattr(user, "language_code", None) if user is not None else None
+
+	if not isinstance(raw, str) or not raw.strip():
+		return resolved_fallback
+
+	norm = raw.strip().lower().replace("_", "-")
+	if norm in locales:
+		return norm
+	base = norm.split("-", 1)[0]
+	if base in locales:
+		return base
+	return resolved_fallback
+
+
 def _lookup(table: dict, dotted_key: str) -> str | None:
 	cur: object = table
 	for part in dotted_key.split("."):
@@ -125,3 +155,12 @@ class Translator:
 
 def get_translator(lang: str | None = None) -> Translator:
 	return Translator(lang or DEFAULT_LANGUAGE)
+
+
+def get_user_translator(
+	source: object | None = None,
+	*,
+	fallback: str = DEFAULT_LANGUAGE,
+) -> Translator:
+	"""Return a `Translator` matching a Telegram user's client `language_code`."""
+	return Translator(resolve_telegram_language(source, fallback=fallback))

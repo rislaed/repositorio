@@ -42,8 +42,17 @@ AVATAR_DOWNLOAD_SIZE = 64  # px
 DELIVERY_DEDUP_TTL = 600  # 10 minutes
 DELIVERY_DEDUP_MAX_SIZE = 2048
 
+def _int_env(name: str, default: int = 0) -> int:
+	try:
+		return max(0, int(getenv(name, str(default)).strip() or str(default)))
+	except ValueError:
+		return default
+
+
 PREVIEW_CACHE_TTL = 86400  # 24 hours
 PREVIEW_CACHE_MAX_SIZE = 512
+PREVIEW_MAX_KB = _int_env("REPOSITORIO_PREVIEW_MAX_KB", 0)
+PREVIEW_FORMAT = getenv("REPOSITORIO_PREVIEW_FORMAT", "auto").strip().lower() or "auto"
 
 MAX_COMMITS_DISPLAYED = 10
 MAX_COMMITS_HEAD = 3

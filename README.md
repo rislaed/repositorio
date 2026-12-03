@@ -98,6 +98,8 @@ location ^~ /p/ {
 | --- | --- | --- |
 | `REPOSITORIO_TELEGRAM_TOKEN` | Токен Telegram-бота | — *(обязательно)* |
 | `REPOSITORIO_WEBHOOK_URL` | Публичный базовый URL для вебхуков и OpenGraph `/p/<token>` | `https://repositorio.inner-core.org` |
+| `REPOSITORIO_PREVIEW_MAX_KB` | Лимит веса картинки для OpenGraph `link_preview` в КБ (`0` — без сжатия, напр. `16` под лимит прокси/ТСПУ) | `0` |
+| `REPOSITORIO_PREVIEW_FORMAT` | Формат OpenGraph-превью (`auto`, `webp`, `jpeg`, `png`) | `auto` |
 | `REPOSITORIO_TELEGRAM_PROXY` | Точечный HTTP/SOCKS5 прокси только для Telegram Bot API (`http://...`, `socks5://...`) | `""` |
 | `REPOSITORIO_DISCORD_PROXY` | Точечный HTTP/SOCKS5 прокси только для Discord webhooks | `""` |
 | `REPOSITORIO_GITHUB_TOKEN` | GitHub PAT для обогащения коммитов, веток, пользователей и создания вебхуков | — |

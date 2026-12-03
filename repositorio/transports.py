@@ -39,6 +39,8 @@ from .consts import (
 	MERGEABILITY_RETRY_DELAYS,
 	PREVIEW_CACHE_MAX_SIZE,
 	PREVIEW_CACHE_TTL,
+	PREVIEW_FORMAT,
+	PREVIEW_MAX_KB,
 	WEBHOOK_BASE_URL,
 )
 from .database import Database, Subscription
@@ -476,25 +478,112 @@ class PreviewEntry:
 	created_at: float
 
 
-def prepare_opengraph_image(image_bytes: bytes) -> bytes:
-	"""Upscale sub-1040px OpenGraph preview PNG cleanly (2x LANCZOS, no padding/bars)."""
+def detect_preview_image_meta(image_bytes: bytes) -> tuple[str, str, int | None, int | None]:
+	"""Return `(mime_type, file_ext, width, height)` for PNG, WebP, or JPEG preview bytes."""
+	if len(image_bytes) >= 24 and image_bytes.startswith(b"\x89PNG\r\n\x1a\n") and image_bytes[12:16] == b"IHDR":
+		w = int.from_bytes(image_bytes[16:20], "big")
+		h = int.from_bytes(image_bytes[20:24], "big")
+		return "image/png", "png", (w if w > 0 else None), (h if h > 0 else None)
+
+	if len(image_bytes) >= 12 and image_bytes[:4] == b"RIFF" and image_bytes[8:12] == b"WEBP":
+		mime, ext = "image/webp", "webp"
+	elif len(image_bytes) >= 3 and image_bytes[:3] == b"\xff\xd8\xff":
+		mime, ext = "image/jpeg", "jpg"
+	else:
+		mime, ext = "image/png", "png"
+
+	try:
+		with Image.open(io.BytesIO(image_bytes)) as im:
+			w, h = im.size
+			return mime, ext, (w if w > 0 else None), (h if h > 0 else None)
+	except Exception:
+		return mime, ext, None, None
+
+
+def prepare_opengraph_image(
+	image_bytes: bytes,
+	*,
+	max_bytes: int = 0,
+	preview_format: str = "auto",
+) -> bytes:
+	"""Prepare OpenGraph preview image (2x crisp PNG by default, or size-capped WebP/JPEG when configured)."""
+	fmt = (preview_format or "auto").strip().lower()
 	try:
 		with Image.open(io.BytesIO(image_bytes)) as src:
 			w, h = src.size
 			if w <= 0 or h <= 0:
 				return image_bytes
 			rgb = src.convert("RGB")
-			if w < 1040:
-				scale = 2.0 if w * 2 <= 1200 else 1040.0 / w
-				w2 = max(1, int(round(w * scale)))
-				h2 = max(1, int(round(h * scale)))
-				rgb = rgb.resize((w2, h2), Image.Resampling.LANCZOS)
 
-			if rgb.size == src.size and src.mode == "RGB":
+			# Default unconstrained path: crisp 2x PNG
+			if max_bytes <= 0 and fmt in ("auto", "png"):
+				if w < 1040:
+					scale = 2.0 if w * 2 <= 1200 else 1040.0 / w
+					rgb = rgb.resize((max(1, int(round(w * scale))), max(1, int(round(h * scale)))), Image.Resampling.LANCZOS)
+				if rgb.size == src.size and src.mode == "RGB":
+					return image_bytes
+				out = io.BytesIO()
+				rgb.save(out, format="PNG", optimize=True)
+				return out.getvalue()
+
+			# Fast return if original PNG already satisfies an explicit size limit and format allows PNG
+			if max_bytes > 0 and fmt in ("auto", "png") and len(image_bytes) <= max_bytes and src.mode == "RGB" and w >= 600:
 				return image_bytes
-			out = io.BytesIO()
-			rgb.save(out, format="PNG", optimize=True)
-			return out.getvalue()
+
+			target_fmt = "JPEG" if fmt in ("jpeg", "jpg") else ("PNG" if fmt == "png" else "WEBP")
+
+			if max_bytes <= 0:
+				if w < 1040:
+					scale = 2.0 if w * 2 <= 1200 else 1040.0 / w
+					rgb = rgb.resize((max(1, int(round(w * scale))), max(1, int(round(h * scale)))), Image.Resampling.LANCZOS)
+				out = io.BytesIO()
+				if target_fmt == "WEBP":
+					rgb.save(out, format="WEBP", quality=88, method=6)
+				elif target_fmt == "JPEG":
+					rgb.save(out, format="JPEG", quality=88, optimize=True)
+				else:
+					rgb.save(out, format="PNG", optimize=True)
+				return out.getvalue()
+
+			# Adaptive search under byte cap: preserve widest crisp resolution possible
+			max_w = min(1040, max(w * 2, 640)) if max_bytes >= 32768 else min(800, max(w, 640))
+			widths = [cw for cw in (1040, 800, 640, 560, 480, 400, 320) if cw <= max_w]
+			if not widths:
+				widths = [min(w, 320)]
+
+			if target_fmt == "PNG":
+				smallest: bytes | None = None
+				for cw in widths:
+					ch = max(1, int(round(h * (cw / w))))
+					resized = rgb if cw == w else rgb.resize((cw, ch), Image.Resampling.LANCZOS)
+					for colors in (128, 64, 32, 16):
+						q = resized.quantize(colors=colors, method=Image.Quantize.MEDIANCUT)
+						buf = io.BytesIO()
+						q.save(buf, format="PNG", optimize=True)
+						data = buf.getvalue()
+						if smallest is None or len(data) < len(smallest):
+							smallest = data
+						if len(data) <= max_bytes:
+							return data
+				return smallest or image_bytes
+
+			qualities = (82, 74, 65, 55, 45, 35) if target_fmt == "WEBP" else (82, 72, 60, 50, 40, 30)
+			smallest = None
+			for cw in widths:
+				ch = max(1, int(round(h * (cw / w))))
+				resized = rgb if cw == w else rgb.resize((cw, ch), Image.Resampling.LANCZOS)
+				for q_val in qualities:
+					buf = io.BytesIO()
+					if target_fmt == "WEBP":
+						resized.save(buf, format="WEBP", quality=q_val, method=6)
+					else:
+						resized.save(buf, format="JPEG", quality=q_val, optimize=True)
+					data = buf.getvalue()
+					if smallest is None or len(data) < len(smallest):
+						smallest = data
+					if len(data) <= max_bytes:
+						return data
+			return smallest or image_bytes
 	except Exception:
 		return image_bytes
 
@@ -537,11 +626,15 @@ class PreviewStore:
 		max_size: int = PREVIEW_CACHE_MAX_SIZE,
 		base_url: str = WEBHOOK_BASE_URL,
 		db: Database | None = None,
+		max_preview_bytes: int | None = None,
+		preview_format: str | None = None,
 	):
 		self._ttl = ttl
 		self._max_size = max_size
 		self._base_url = base_url.rstrip("/")
 		self._db = db
+		self._max_preview_bytes = (PREVIEW_MAX_KB * 1024) if max_preview_bytes is None else max(0, int(max_preview_bytes))
+		self._preview_format = (PREVIEW_FORMAT if preview_format is None else preview_format).strip().lower() or "auto"
 		self._entries: OrderedDict[str, PreviewEntry] = OrderedDict()
 
 	def put(
@@ -557,7 +650,11 @@ class PreviewStore:
 		while len(self._entries) >= self._max_size:
 			self._entries.popitem(last=False)
 
-		prepared = prepare_opengraph_image(image_bytes)
+		prepared = prepare_opengraph_image(
+			image_bytes,
+			max_bytes=self._max_preview_bytes,
+			preview_format=self._preview_format,
+		)
 		token = secrets.token_urlsafe(9)
 		self._entries[token] = PreviewEntry(
 			token=token,
@@ -621,8 +718,14 @@ class PreviewStore:
 	def build_preview_url(self, token: str) -> str:
 		return f"{self._base_url}/p/{token}"
 
-	def build_image_url(self, token: str) -> str:
-		return f"{self._base_url}/p/{token}.png"
+	def build_image_url(self, token: str, image_bytes: bytes | None = None) -> str:
+		raw = image_bytes
+		if raw is None:
+			entry = self._entries.get(token)
+			if entry is not None:
+				raw = entry.image_bytes
+		ext = detect_preview_image_meta(raw)[1] if raw is not None else "png"
+		return f"{self._base_url}/p/{token}.{ext}"
 
 	def _prune_expired(self, now: float) -> None:
 		expired = [k for k, v in self._entries.items() if now - v.created_at > self._ttl]

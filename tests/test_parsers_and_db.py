@@ -3110,3 +3110,92 @@ async def test_per_binding_test_delivery_and_discord_error_reporting(tmp_path):
 		filters_ui.set_dispatcher(old_filters_disp)
 		filters_ui.clear_ui_state()
 		await db.close()
+
+
+@pytest.mark.asyncio
+async def test_preview_store_size_limit_compression_and_routes(tmp_path):
+	"""PREVIEW_MAX_KB compresses OpenGraph previews under byte limit (WebP/JPEG) and updates routes."""
+	from aiohttp.test_utils import TestClient, TestServer
+	from repositorio.renderer import render_event
+	from repositorio.server import create_webhook_app
+	from repositorio.transports import NotificationDispatcher, PreviewStore, detect_preview_image_meta
+	from repositorio.utils.avatars import AvatarCache
+
+	ev = PushEvent(
+		repository="rislaed/repositorio",
+		platform="github",
+		branch="main",
+		forced=False,
+		before_sha="0" * 40,
+		after_sha="deadbeef12345678",
+		sender=UserInfo("dry-run", "Dry-Run Test", ""),
+		commits=[
+			CommitInfo(
+				sha="deadbeef12345678",
+				message="test: size-capped preview",
+				author=UserInfo("dry-run", "Dry-Run Test", ""),
+				files=[FileDiff(path="README.md", additions=1, deletions=0, patch="@@ -1 +1 @@\n+x")],
+			)
+		],
+	)
+	raw_png = render_event(ev, {}, lang="ru", min_size_mode="2:1")
+	assert len(raw_png) > 16 * 1024
+
+	db = Database(tmp_path / "preview_cap.db")
+	await db.initialize()
+	try:
+		# 1. Auto mode with 16 KB cap selects WebP <= 16384 bytes
+		store_webp = PreviewStore(
+			db=db,
+			base_url="https://repositorio.inner-core.org",
+			max_preview_bytes=16 * 1024,
+			preview_format="auto",
+		)
+		tok_webp = await store_webp.put_async(raw_png, title="WebP Cap")
+		entry_webp = await store_webp.get_async(tok_webp)
+		assert entry_webp is not None
+		assert len(entry_webp.image_bytes) <= 16 * 1024
+		mime_w, ext_w, w_w, h_w = detect_preview_image_meta(entry_webp.image_bytes)
+		assert (mime_w, ext_w) == ("image/webp", "webp")
+		assert w_w is not None and h_w is not None
+		assert store_webp.build_image_url(tok_webp).endswith(f"/p/{tok_webp}.webp")
+
+		disp = NotificationDispatcher(db=db, avatar_cache=AvatarCache(), transports={})
+		app_webp = create_webhook_app(db, disp, preview_store=store_webp)
+		async with TestClient(TestServer(app_webp)) as client:
+			page = await client.get(f"/p/{tok_webp}", headers={"User-Agent": "TelegramBot (like TwitterBot)"})
+			assert page.status == 200
+			html_w = await page.text()
+			assert f"/p/{tok_webp}.webp" in html_w
+			assert '<meta property="og:image:type" content="image/webp">' in html_w
+			img_r = await client.get(f"/p/{tok_webp}.webp")
+			assert img_r.status == 200
+			assert img_r.content_type == "image/webp"
+			assert len(await img_r.read()) <= 16 * 1024
+
+		# 2. Explicit JPEG mode with 16 KB cap selects JPEG <= 16384 bytes
+		store_jpg = PreviewStore(
+			db=db,
+			base_url="https://repositorio.inner-core.org",
+			max_preview_bytes=16 * 1024,
+			preview_format="jpeg",
+		)
+		tok_jpg = await store_jpg.put_async(raw_png, title="JPEG Cap")
+		entry_jpg = await store_jpg.get_async(tok_jpg)
+		assert entry_jpg is not None
+		assert len(entry_jpg.image_bytes) <= 16 * 1024
+		mime_j, ext_j, _, _ = detect_preview_image_meta(entry_jpg.image_bytes)
+		assert (mime_j, ext_j) == ("image/jpeg", "jpg")
+
+		app_jpg = create_webhook_app(db, disp, preview_store=store_jpg)
+		async with TestClient(TestServer(app_jpg)) as client:
+			page = await client.get(f"/p/{tok_jpg}", headers={"User-Agent": "TelegramBot (like TwitterBot)"})
+			html_j = await page.text()
+			assert f"/p/{tok_jpg}.jpg" in html_j
+			assert '<meta property="og:image:type" content="image/jpeg">' in html_j
+			img_r = await client.get(f"/p/{tok_jpg}.jpg")
+			assert img_r.status == 200
+			assert img_r.content_type == "image/jpeg"
+		await disp.close()
+	finally:
+		await db.close()

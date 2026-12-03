@@ -11,7 +11,7 @@ from aiohttp import web
 from .consts import DELIVERY_DEDUP_MAX_SIZE, DELIVERY_DEDUP_TTL
 from .database import Database
 from .platforms import PLATFORMS, PlatformAdapter
-from .transports import NotificationDispatcher, PreviewStore
+from .transports import NotificationDispatcher, PreviewStore, detect_preview_image_meta
 
 log = logging.getLogger(__name__)
 
@@ -69,7 +69,7 @@ def create_webhook_app(
 
 	for adapter in PLATFORMS.values():
 		app.router.add_post(adapter.hook_path, _make_webhook_handler(adapter))
-	app.router.add_get("/p/{token}.png", handle_preview_image)
+	app.router.add_get(r"/p/{token}.{ext:(?:png|webp|jpg|jpeg)}", handle_preview_image)
 	app.router.add_get("/p/{token}", handle_preview_page)
 	app.router.add_get("/robots.txt", handle_robots)
 	app.router.add_get("/health", handle_health)
@@ -99,25 +99,16 @@ async def handle_preview_image(request: web.Request) -> web.Response:
 	if entry is None:
 		log.info("OpenGraph image %s -> 404 (ua=%s)", token, ua[:80])
 		return web.Response(status=404, text="Not found")
-	log.info("OpenGraph image %s -> 200 (%d bytes, ua=%s)", token, len(entry.image_bytes), ua[:80])
+	mime, _, _, _ = detect_preview_image_meta(entry.image_bytes)
+	log.info("OpenGraph image %s -> 200 (%d bytes, %s, ua=%s)", token, len(entry.image_bytes), mime, ua[:80])
 	return web.Response(
 		body=entry.image_bytes,
-		content_type="image/png",
+		content_type=mime,
 		headers={
 			"Cache-Control": "public, max-age=86400",
 			"ETag": f'"{token}"',
 		},
 	)
-
-
-def _png_dimensions(image_bytes: bytes) -> tuple[int, int] | None:
-	"""Extract `(width, height)` from a PNG IHDR chunk without decoding pixels."""
-	if len(image_bytes) >= 24 and image_bytes.startswith(b"\x89PNG\r\n\x1a\n") and image_bytes[12:16] == b"IHDR":
-		w = int.from_bytes(image_bytes[16:20], "big")
-		h = int.from_bytes(image_bytes[20:24], "big")
-		if w > 0 and h > 0:
-			return w, h
-	return None
 
 
 async def handle_preview_page(request: web.Request) -> web.Response:
@@ -144,14 +135,14 @@ async def handle_preview_page(request: web.Request) -> web.Response:
 
 	log.info("OpenGraph page %s -> 200 (ua=%s)", token, raw_ua[:80])
 	preview_url = store.build_preview_url(token)
-	image_url = store.build_image_url(token)
+	image_url = store.build_image_url(token, entry.image_bytes)
 	title = escape(entry.title or "Repositorio")
 	description = escape(entry.description or entry.title or "Repositorio event preview")
-	dims = _png_dimensions(entry.image_bytes)
+	mime, _, w, h = detect_preview_image_meta(entry.image_bytes)
 	dims_meta = (
-		f'<meta property="og:image:width" content="{dims[0]}">'
-		f'<meta property="og:image:height" content="{dims[1]}">'
-		if dims is not None
+		f'<meta property="og:image:width" content="{w}">'
+		f'<meta property="og:image:height" content="{h}">'
+		if w is not None and h is not None
 		else ""
 	)
 	target_link = (
@@ -170,7 +161,7 @@ async def handle_preview_page(request: web.Request) -> web.Response:
 		f'<meta property="og:description" content="{description}">'
 		f'<meta property="og:image" content="{escape(image_url)}">'
 		f'<meta property="og:image:secure_url" content="{escape(image_url)}">'
-		'<meta property="og:image:type" content="image/png">'
+		f'<meta property="og:image:type" content="{escape(mime)}">'
 		f"{dims_meta}"
 		'<meta name="twitter:card" content="summary_large_image">'
 		f'<meta name="twitter:title" content="{title}">'

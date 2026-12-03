@@ -694,9 +694,9 @@ def resolve_disable_notification(silent_mode: str, event: RepositoryEvent, *, ha
 
 
 def build_link_preview_message(preview_url: str, *, mentions: list[str] | tuple[str, ...] = ()) -> tuple[str, LinkPreviewOptions]:
-	"""Build zero-text (or ping-annotated) HTML anchor + large Telegram LinkPreviewOptions."""
+	"""Build zero-text (or ping-annotated) message + large Telegram LinkPreviewOptions."""
 	ping_tail = f"\n🔔 {' '.join(escape(m) for m in mentions)}" if mentions else ""
-	text = f'<a href="{escape(preview_url)}">&#8288;</a>{ping_tail}'
+	text = f"&#8288;{ping_tail}"
 	options = LinkPreviewOptions(
 		is_disabled=False,
 		url=preview_url,

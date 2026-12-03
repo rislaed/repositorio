@@ -35,6 +35,8 @@ async def start():
 		level=logging.DEBUG if DEBUGGING_ENABLED else logging.INFO,
 		format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 	)
+	logging.getLogger("aiosqlite").setLevel(logging.INFO)
+	logging.getLogger("PIL").setLevel(logging.INFO)
 
 	# Database
 	db = Database()

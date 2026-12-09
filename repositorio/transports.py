@@ -2284,7 +2284,7 @@ class NotificationDispatcher:
 			else await self._db.get_subscriptions_for_event(event.platform, event.repository)
 		)
 		if not subscriptions:
-			log.debug("No subscriptions for %s", event.repository)
+			log.info("No subscriptions for %s %s", event.platform, event.repository)
 			return [], 0, []
 
 		if isinstance(event, CommentEvent) and event.context_ref and (not event.context_title or not event.context_branch):
@@ -2317,7 +2317,10 @@ class NotificationDispatcher:
 			else:
 				filtered_count += 1
 		if not matched:
-			log.debug("No matching subscriptions for %s %s", event_type, event.repository)
+			log.info(
+				"All %d subscription(s) filtered out %s %s (branch=%s, actor=%s)",
+				len(subscriptions), event_type, event.repository, event_branch, event_actor,
+			)
 			return [], filtered_count, errors
 
 		avatar_info = collect_avatar_info(event)
@@ -2418,7 +2421,18 @@ class NotificationDispatcher:
 
 	async def dispatch(self, event: RepositoryEvent) -> list[SentNotification]:
 		"""Filter matching bindings, render card once, send via each binding's transport."""
-		receipts, _, _ = await self.dispatch_detailed(event)
+		receipts, filtered_count, errors = await self.dispatch_detailed(event)
+		event_type = get_event_type_name(event)
+		if errors:
+			log.warning(
+				"Dispatched %s for %s with errors (delivered=%d, filtered=%d): %s",
+				event_type, event.repository, len(receipts), filtered_count, "; ".join(errors),
+			)
+		elif receipts or filtered_count:
+			log.info(
+				"Dispatched %s for %s (delivered=%d, filtered=%d)",
+				event_type, event.repository, len(receipts), filtered_count,
+			)
 		return receipts
 
 	async def poll_mergeability_and_update(

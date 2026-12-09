@@ -10,6 +10,7 @@ from aiohttp import web
 
 from .consts import DELIVERY_DEDUP_MAX_SIZE, DELIVERY_DEDUP_TTL
 from .database import Database
+from .events import PullRequestEvent, PushEvent
 from .platforms import PLATFORMS, PlatformAdapter
 from .transports import NotificationDispatcher, PreviewStore, detect_preview_image_meta
 
@@ -209,14 +210,29 @@ async def handle_webhook(request: web.Request, adapter: PlatformAdapter) -> web.
 
 	dedup = request.app[_DEDUP_KEY]
 	if delivery_id and dedup.seen_or_add(f"{adapter.name}:{delivery_id}"):
+		log.info("Ignored duplicate %s %s delivery %s for %s", adapter.display_name, event_type, delivery_id, repo_name or "<unknown>")
 		return web.Response(status=200, text="Duplicate delivery ignored")
 
 	event = adapter.parse_event(event_type, payload)
 	if event is None:
+		log.info("Ignored %s %s event for %s (ref=%s)", adapter.display_name, event_type, repo_name or "<unknown>", payload.get("ref", ""))
 		return web.Response(status=200, text="Event ignored")
 
 	await adapter.enrich_event(event, payload)
-	log.info("%s %s event for %s", adapter.display_name, event_type, event.repository)
+	if isinstance(event, PushEvent):
+		log.info(
+			"%s %s event for %s (branch=%s, forced=%s, commits=%d, +%d/-%d)",
+			adapter.display_name, event_type, event.repository,
+			event.branch, event.forced, len(event.commits), event.additions, event.deletions,
+		)
+	elif isinstance(event, PullRequestEvent):
+		log.info(
+			"%s %s event for %s (#%d, action=%s, draft=%s, mergeable=%s)",
+			adapter.display_name, event_type, event.repository,
+			event.number, event.action, event.draft, event.mergeable,
+		)
+	else:
+		log.info("%s %s event for %s", adapter.display_name, event_type, event.repository)
 
 	dispatcher = request.app[_DISPATCHER_KEY]
 	await dispatcher.dispatch(event)

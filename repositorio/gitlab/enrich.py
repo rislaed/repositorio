@@ -3,7 +3,7 @@
 from __future__ import annotations
 import asyncio
 import logging
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import aiohttp
 
@@ -26,19 +26,31 @@ def _gitlab_headers(*, authenticated: bool = True) -> dict[str, str]:
 	return {"PRIVATE-TOKEN": GITLAB_BOT_TOKEN} if (authenticated and GITLAB_BOT_TOKEN) else {}
 
 
+def _api_base_for_payload(payload: dict | None) -> str:
+	if isinstance(payload, dict):
+		web_url = str((payload.get("project") or {}).get("web_url") or "").strip()
+		if web_url:
+			parsed = urlparse(web_url)
+			if parsed.scheme and parsed.netloc:
+				return f"{parsed.scheme}://{parsed.netloc}/api/v4"
+	return _API_BASE
+
+
 async def _fetch_json(session: aiohttp.ClientSession, url: str, *, allow_anon_fallback: bool = True) -> dict | list | None:
 	try:
-		async with session.get(url, headers=_gitlab_headers(authenticated=True), timeout=aiohttp.ClientTimeout(total=8)) as resp:
+		async with session.get(url, headers=_gitlab_headers(authenticated=True), timeout=aiohttp.ClientTimeout(total=10)) as resp:
 			if resp.status in (401, 403) and allow_anon_fallback and GITLAB_BOT_TOKEN:
-				async with session.get(url, headers=_gitlab_headers(authenticated=False), timeout=aiohttp.ClientTimeout(total=8)) as anon_resp:
+				async with session.get(url, headers=_gitlab_headers(authenticated=False), timeout=aiohttp.ClientTimeout(total=10)) as anon_resp:
 					if anon_resp.status == 200:
 						return await anon_resp.json()
+					log.warning("GitLab API GET %s -> HTTP %d (anon fallback HTTP %d)", url, resp.status, anon_resp.status)
 					return None
 			if resp.status != 200:
+				log.warning("GitLab API GET %s -> HTTP %d", url, resp.status)
 				return None
 			return await resp.json()
-	except Exception:
-		log.debug("GitLab enrichment request failed for %s", url, exc_info=True)
+	except Exception as exc:
+		log.warning("GitLab API GET %s failed: %s", url, exc)
 		return None
 
 
@@ -64,7 +76,7 @@ async def _resolve_avatar_by_email(session: aiohttp.ClientSession, email: str) -
 	return ""
 
 
-async def _enrich_push(session: aiohttp.ClientSession, event: PushEvent) -> None:
+async def _enrich_push(session: aiohttp.ClientSession, event: PushEvent, api_base: str = _API_BASE) -> None:
 	if not event.commits:
 		return
 
@@ -79,14 +91,14 @@ async def _enrich_push(session: aiohttp.ClientSession, event: PushEvent) -> None
 	async def _fetch_commit(commit: CommitInfo) -> None:
 		if not commit.sha:
 			return
-		base = f"{_API_BASE}/projects/{encoded_proj}/repository/commits/{quote(commit.sha, safe='')}"
+		base = f"{api_base}/projects/{encoded_proj}/repository/commits/{quote(commit.sha, safe='')}"
 		if include_patches:
 			commit_data, diff_data = await asyncio.gather(
-				_fetch_json(session, base),
+				_fetch_json(session, f"{base}?stats=true"),
 				_fetch_json(session, f"{base}/diff?per_page=100"),
 			)
 		else:
-			commit_data = await _fetch_json(session, base)
+			commit_data = await _fetch_json(session, f"{base}?stats=true")
 			diff_data = None
 
 		if isinstance(commit_data, dict):
@@ -136,6 +148,9 @@ async def _enrich_push(session: aiohttp.ClientSession, event: PushEvent) -> None
 				))
 			commit.files_changed_override = len(parsed_files)
 			commit.files = parsed_files
+			if commit.additions == 0 and commit.deletions == 0 and parsed_files:
+				commit.additions = sum(f.additions for f in parsed_files)
+				commit.deletions = sum(f.deletions for f in parsed_files)
 
 	await asyncio.gather(*(_fetch_commit(c) for c in targets))
 	event.additions = sum(c.additions for c in targets)
@@ -263,7 +278,7 @@ async def fetch_gitlab_commit_push(project_full_name: str, commit_sha: str) -> P
 	base = f"{_API_BASE}/projects/{encoded_proj}/repository/commits/{quote(commit_sha, safe='')}"
 	async with aiohttp.ClientSession() as session:
 		commit_data, diff_data, refs_data = await asyncio.gather(
-			_fetch_json(session, base),
+			_fetch_json(session, f"{base}?stats=true"),
 			_fetch_json(session, f"{base}/diff?per_page=100"),
 			_fetch_json(session, f"{base}/refs?type=branch"),
 		)
@@ -301,6 +316,11 @@ async def fetch_gitlab_commit_push(project_full_name: str, commit_sha: str) -> P
 			f_add, f_del = _count_patch_changes(patch)
 			parsed_files.append(FileDiff(path=path, status=status, additions=f_add, deletions=f_del, patch=patch))
 	stats = commit_data.get("stats") or {}
+	c_add = int(stats.get("additions", 0))
+	c_del = int(stats.get("deletions", 0))
+	if c_add == 0 and c_del == 0 and parsed_files:
+		c_add = sum(f.additions for f in parsed_files)
+		c_del = sum(f.deletions for f in parsed_files)
 	branch = ""
 	if isinstance(refs_data, list) and refs_data:
 		branch = str(refs_data[0].get("name") or "")
@@ -315,8 +335,8 @@ async def fetch_gitlab_commit_push(project_full_name: str, commit_sha: str) -> P
 		before_sha=before_sha,
 		after_sha=sha,
 		sender=author,
-		additions=int(stats.get("additions", 0)),
-		deletions=int(stats.get("deletions", 0)),
+		additions=c_add,
+		deletions=c_del,
 		url=str(commit_data.get("web_url") or f"{GITLAB_URL}/{project_full_name}/-/commit/{sha}"),
 		commits=[
 			CommitInfo(
@@ -324,8 +344,8 @@ async def fetch_gitlab_commit_push(project_full_name: str, commit_sha: str) -> P
 				message=title or sha[:8],
 				description=desc,
 				author=author,
-				additions=int(stats.get("additions", 0)),
-				deletions=int(stats.get("deletions", 0)),
+				additions=c_add,
+				deletions=c_del,
 				files_changed_override=len(parsed_files),
 				files=parsed_files,
 			)
@@ -394,9 +414,10 @@ async def _enrich_pull_request(session: aiohttp.ClientSession, event: PullReques
 
 async def enrich_gitlab_event(event: RepositoryEvent, payload: dict | None = None) -> None:
 	"""Fill commit diff stats, patches, MR counts/diffs/body, comment context/replies, and avatars omitted from GitLab payloads."""
+	api_base = _api_base_for_payload(payload)
 	if isinstance(event, PushEvent):
 		async with aiohttp.ClientSession() as session:
-			await _enrich_push(session, event)
+			await _enrich_push(session, event, api_base=api_base)
 	elif isinstance(event, PullRequestEvent):
 		async with aiohttp.ClientSession() as session:
 			await _enrich_pull_request(session, event)

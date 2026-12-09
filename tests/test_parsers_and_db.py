@@ -3902,3 +3902,120 @@ async def test_draft_dedup_pr_description_og_desc_and_link_preview_deferral(tmp_
 		await disp.close()
 	finally:
 		await db.close()
+
+
+@pytest.mark.asyncio
+async def test_gitlab_force_push_webhook_and_commit_diff_fallback(tmp_path):
+	"""GitLab force-push delivers through webhook->dispatcher and commit diff enrichment falls back to patch counts."""
+	from aiohttp.test_utils import TestClient, TestServer
+	from repositorio.gitlab import enrich as gl_enrich
+	from repositorio.server import create_webhook_app
+	from repositorio.transports import AvatarCache, NotificationDispatcher, TelegramTransport
+
+	db = Database(str(tmp_path / "gl_force.db"))
+	await db.initialize()
+	sent_photos = []
+
+	class _FakeBot:
+		async def send_photo(self, chat_id: int, photo=None, reply_markup=None, **kwargs):
+			sent_photos.append((chat_id, reply_markup))
+			return SimpleNamespace(message_id=77)
+
+	try:
+		repo_id = await db.add_repository("gitlab", "zheka2304/innercore-1.16", "1", "sec123")
+		await db.add_subscription(repo_id, -100999, events="all", delivery_mode="photo")
+		disp = NotificationDispatcher(db, AvatarCache(), {"telegram": TelegramTransport(_FakeBot(), db=db)})
+		app = create_webhook_app(db, disp)
+
+		force_payload = {
+			"object_kind": "push",
+			"ref": "refs/heads/master",
+			"before": "1111111111111111111111111111111111111111",
+			"after": "2222222222222222222222222222222222222222",
+			"total_commits_count": 0,
+			"commits": [],
+			"user_username": "rislaed",
+			"user_name": "RislaeD",
+			"project": {
+				"path_with_namespace": "zheka2304/innercore-1.16",
+				"web_url": "https://gitlab.com/zheka2304/innercore-1.16",
+			},
+		}
+		async with TestClient(TestServer(app)) as client:
+			resp = await client.post(
+				"/gitlab/hook",
+				json=force_payload,
+				headers={
+					"X-Gitlab-Event": "Push Hook",
+					"X-Gitlab-Token": "sec123",
+					"X-Gitlab-Event-UUID": "uuid-force-1",
+				},
+			)
+			assert resp.status == 200
+		assert len(sent_photos) == 1
+		assert sent_photos[0][0] == -100999
+
+		# Enricher derives custom GitLab API origin and computes additions/deletions from /diff when stats omitted
+		seen_urls = []
+
+		class _FakeResp:
+			def __init__(self, status: int, body):
+				self.status = status
+				self._body = body
+
+			async def json(self):
+				return self._body
+
+			async def __aenter__(self):
+				return self
+
+			async def __aexit__(self, *args):
+				return False
+
+		class _FakeSession:
+			def get(self, url, **kwargs):
+				seen_urls.append(url)
+				if "/diff" in url:
+					return _FakeResp(200, [
+						{"new_path": "src/main.cpp", "modified": True, "diff": "@@ -1,2 +1,3 @@\n int a = 1;\n-int b = 2;\n+int b = 3;\n+int c = 4;\n"},
+					])
+				if "/repository/commits/" in url:
+					return _FakeResp(200, {"id": "abcdef12", "message": "fix: patch stats", "author_email": ""})
+				return _FakeResp(404, {})
+
+			async def __aenter__(self):
+				return self
+
+			async def __aexit__(self, *args):
+				return False
+
+		push_ev = parse_gitlab_event("Push Hook", {
+			"ref": "refs/heads/master",
+			"before": "1111111111111111111111111111111111111111",
+			"after": "abcdef12abcdef12abcdef12abcdef12abcdef12",
+			"total_commits_count": 1,
+			"commits": [{"id": "abcdef12", "message": "fix: patch stats", "modified": ["src/main.cpp"]}],
+			"user_username": "rislaed",
+			"project": {
+				"path_with_namespace": "zheka2304/innercore-1.16",
+				"web_url": "https://git.example.org/zheka2304/innercore-1.16",
+			},
+		})
+		orig_cs = gl_enrich.aiohttp.ClientSession
+		gl_enrich.aiohttp.ClientSession = lambda *a, **kw: _FakeSession()
+		try:
+			await gl_enrich.enrich_gitlab_event(
+				push_ev,
+				{"project": {"web_url": "https://git.example.org/zheka2304/innercore-1.16"}},
+			)
+		finally:
+			gl_enrich.aiohttp.ClientSession = orig_cs
+
+		assert any(u.startswith("https://git.example.org/api/v4/") for u in seen_urls)
+		assert push_ev.commits[0].additions == 2
+		assert push_ev.commits[0].deletions == 1
+		assert push_ev.additions == 2 and push_ev.deletions == 1
+		assert "int c = 4;" in push_ev.commits[0].files[0].patch
+		await disp.close()
+	finally:
+		await db.close()

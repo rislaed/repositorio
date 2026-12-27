@@ -41,6 +41,7 @@ class Subscription:
 	silent_mode: str = "smart"  # "smart" | "always" | "never"
 	lang: str = DEFAULT_LANGUAGE  # Card & text notification language ("en" | "ru" | ...)
 	card_size: str = DEFAULT_CARD_SIZE_MODE  # "auto" | "4:1" | "3:1" | "tail"
+	event_pings: str = "{}"  # JSON dict mapping "all" or event type -> ["@user1", ...]
 
 	def __post_init__(self) -> None:
 		if self.link_preview and self.delivery_mode == "photo":
@@ -108,6 +109,7 @@ class Database:
 				silent_mode TEXT NOT NULL DEFAULT 'smart',
 				lang TEXT NOT NULL DEFAULT 'en',
 				card_size TEXT NOT NULL DEFAULT 'auto',
+				event_pings TEXT NOT NULL DEFAULT '{}',
 				created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
 				UNIQUE(repo_id, transport, target, thread_id)
 			);
@@ -237,6 +239,7 @@ class Database:
 					silent_mode TEXT NOT NULL DEFAULT 'smart',
 					lang TEXT NOT NULL DEFAULT 'en',
 					card_size TEXT NOT NULL DEFAULT 'auto',
+					event_pings TEXT NOT NULL DEFAULT '{{}}',
 					created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
 					UNIQUE(repo_id, transport, target, thread_id)
 				);
@@ -258,6 +261,7 @@ class Database:
 				("silent_mode", "TEXT NOT NULL DEFAULT 'smart'"),
 				("lang", "TEXT NOT NULL DEFAULT 'en'"),
 				("card_size", "TEXT NOT NULL DEFAULT 'auto'"),
+				("event_pings", "TEXT NOT NULL DEFAULT '{}'"),
 			)
 			added_cols: set[str] = set()
 			for col_name, col_def in migrations:
@@ -302,11 +306,12 @@ class Database:
 						silent_mode TEXT NOT NULL DEFAULT 'smart',
 						lang TEXT NOT NULL DEFAULT 'en',
 						card_size TEXT NOT NULL DEFAULT 'auto',
+						event_pings TEXT NOT NULL DEFAULT '{{}}',
 						created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
 						UNIQUE(repo_id, transport, target, thread_id)
 					);
-					INSERT INTO subscriptions (id, repo_id, transport, target, label, events, branch_filter, user_filter, path_filter, link_preview, delivery_mode, thread_id, thread_title, show_diff, show_buttons, silent_mode, lang, card_size, created_at)
-					SELECT id, repo_id, transport, target, label, events, branch_filter, user_filter, path_filter, link_preview, delivery_mode, thread_id, thread_title, show_diff, show_buttons, silent_mode, COALESCE(NULLIF(lang, ''), 'en'), COALESCE(NULLIF(card_size, ''), 'auto'), {sub_created_expr}
+					INSERT INTO subscriptions (id, repo_id, transport, target, label, events, branch_filter, user_filter, path_filter, link_preview, delivery_mode, thread_id, thread_title, show_diff, show_buttons, silent_mode, lang, card_size, event_pings, created_at)
+					SELECT id, repo_id, transport, target, label, events, branch_filter, user_filter, path_filter, link_preview, delivery_mode, thread_id, thread_title, show_diff, show_buttons, silent_mode, COALESCE(NULLIF(lang, ''), 'en'), COALESCE(NULLIF(card_size, ''), 'auto'), {("COALESCE(NULLIF(event_pings, ''), '{}')" if "event_pings" in cols else "'{}'")}, {sub_created_expr}
 					FROM _subscriptions_old;
 					DROP TABLE _subscriptions_old;
 				""")
@@ -478,7 +483,7 @@ class Database:
 	_SUB_JOIN_SELECT = (
 		"r.*, s.id as sub_id, s.repo_id, s.transport, s.target, s.label, s.events, "
 		"s.branch_filter, s.user_filter, s.path_filter, s.link_preview, s.delivery_mode, "
-		"s.thread_id, s.thread_title, s.show_diff, s.show_buttons, s.silent_mode, s.lang, s.card_size"
+		"s.thread_id, s.thread_title, s.show_diff, s.show_buttons, s.silent_mode, s.lang, s.card_size, s.event_pings"
 	)
 
 	async def add_subscription(
@@ -693,6 +698,7 @@ class Database:
 				silent_mode=str(r["silent_mode"]) if "silent_mode" in keys else "smart",
 				lang=str(r["lang"]) if ("lang" in keys and r["lang"]) else DEFAULT_LANGUAGE,
 				card_size=str(r["card_size"]) if ("card_size" in keys and r["card_size"]) else DEFAULT_CARD_SIZE_MODE,
+				event_pings=str(r["event_pings"]) if ("event_pings" in keys and r["event_pings"]) else "{}",
 			),
 		)
 
@@ -714,6 +720,7 @@ class Database:
 			silent_mode=str(row["silent_mode"]) if "silent_mode" in keys else "smart",
 			lang=str(row["lang"]) if ("lang" in keys and row["lang"]) else DEFAULT_LANGUAGE,
 			card_size=str(row["card_size"]) if ("card_size" in keys and row["card_size"]) else DEFAULT_CARD_SIZE_MODE,
+			event_pings=str(row["event_pings"]) if ("event_pings" in keys and row["event_pings"]) else "{}",
 		)
 
 	async def update_subscription_events_by_id(self, sub_id: int, events: str) -> bool:
@@ -956,6 +963,25 @@ class Database:
 			norm = (cs or DEFAULT_CARD_SIZE_MODE).strip().lower()
 			rows.append((norm if norm in CARD_SIZE_MODES else DEFAULT_CARD_SIZE_MODE, sub_id))
 		await db.executemany("UPDATE subscriptions SET card_size = ? WHERE id = ?", rows)
+		await db.commit()
+
+	async def update_subscription_event_pings_by_id(self, sub_id: int, event_pings: str) -> bool:
+		db = self._ensure_connected()
+		cursor = await db.execute(
+			"UPDATE subscriptions SET event_pings = ? WHERE id = ?",
+			(event_pings or "{}", sub_id),
+		)
+		await db.commit()
+		return cursor.rowcount > 0
+
+	async def bulk_update_subscription_event_pings(self, updates: Sequence[tuple[int, str]]) -> None:
+		if not updates:
+			return
+		db = self._ensure_connected()
+		await db.executemany(
+			"UPDATE subscriptions SET event_pings = ? WHERE id = ?",
+			[(raw or "{}", sub_id) for sub_id, raw in updates],
+		)
 		await db.commit()
 
 	async def update_subscription_thread_by_id(self, sub_id: int, thread_id: int, thread_title: str = "") -> bool:

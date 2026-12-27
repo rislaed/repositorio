@@ -481,6 +481,7 @@ def draw_avatar(
 	"""Draw a circular avatar (image or letter fallback)."""
 	if surface is not None:
 		ctx.save()
+		ctx.new_path()
 		ctx.arc(cx, cy, radius, 0, 2 * math.pi)
 		ctx.clip()
 
@@ -493,6 +494,7 @@ def draw_avatar(
 		ctx.paint()
 		ctx.restore()
 	else:
+		ctx.new_path()
 		ctx.arc(cx, cy, radius, 0, 2 * math.pi)
 		ctx.set_source_rgb(*CARD_BORDER)
 		ctx.fill()
@@ -504,6 +506,7 @@ def draw_avatar(
 		ctx.show_text(fallback_letter)
 
 	# Crisp subtle ring around avatar
+	ctx.new_path()
 	ctx.arc(cx, cy, radius, 0, 2 * math.pi)
 	ctx.set_source_rgba(1, 1, 1, 0.14)
 	ctx.set_line_width(1)
@@ -553,14 +556,20 @@ def resolve_branch_pill(branch_name: str) -> tuple[str, tuple[float, float, floa
 	return icon_name, icon_color, remainder
 
 
-def _measure_text_pill(ctx: cairo.Context, text: str, max_width: float | None = None) -> tuple[float, float, str]:
-	"""Measure dark icon+text pill dimensions ``(width, height, fitted_text)``."""
+def measure_icon_pill(
+	ctx: cairo.Context,
+	text: str,
+	*,
+	has_icon: bool = True,
+	max_width: float | None = None,
+) -> tuple[float, float, str]:
+	"""Measure dark rounded pill dimensions ``(width, height, fitted_text)`` using font metrics."""
 	if not text:
 		return 0.0, 0.0, ""
 	set_font(ctx, FONT_FAMILY, PILL_FONT_SIZE)
 	ascent, descent, _, _, _ = ctx.font_extents()
 	ph = ascent + descent + PILL_PADDING_V * 2
-	icon_reserve = BRANCH_ICON_SIZE + BRANCH_ICON_GAP
+	icon_reserve = (BRANCH_ICON_SIZE + BRANCH_ICON_GAP) if has_icon else 0.0
 	fitted = text
 	if max_width is not None:
 		fitted = truncate_to_width(
@@ -571,16 +580,17 @@ def _measure_text_pill(ctx: cairo.Context, text: str, max_width: float | None = 
 	return pw, ph, fitted
 
 
-def _draw_icon_pill(
+def draw_icon_pill(
 	ctx: cairo.Context,
 	x: float,
 	y: float,
 	text: str,
-	icon_drawer: Callable[[float, float], None],
+	icon_drawer: Callable[[float, float], None] | None = None,
 	max_width: float | None = None,
 ) -> float:
-	"""Draw a dark rounded pill with a left-aligned vector icon callback and text."""
-	pw, ph, fitted = _measure_text_pill(ctx, text, max_width=max_width)
+	"""Draw a dark rounded pill matching branch/tag pills (regular Inter, constant metric height)."""
+	has_icon = icon_drawer is not None
+	pw, ph, fitted = measure_icon_pill(ctx, text, has_icon=has_icon, max_width=max_width)
 	if not fitted:
 		return 0.0
 
@@ -597,14 +607,30 @@ def _draw_icon_pill(
 	ctx.set_line_width(1)
 	ctx.stroke()
 
-	icon_x = x + PILL_PADDING_H
-	icon_y = y + (ph - BRANCH_ICON_SIZE) / 2
-	icon_drawer(icon_x, icon_y)
+	text_x = x + PILL_PADDING_H
+	if icon_drawer is not None:
+		icon_y = y + (ph - BRANCH_ICON_SIZE) / 2
+		icon_drawer(text_x, icon_y)
+		text_x += BRANCH_ICON_SIZE + BRANCH_ICON_GAP
 
 	baseline_y = y + PILL_PADDING_V + ascent
-	text_x = icon_x + BRANCH_ICON_SIZE + BRANCH_ICON_GAP
 	draw_text_shadowed(ctx, text_x, baseline_y, fitted, BRANCH_PILL_TEXT)
 	return pw
+
+
+def _measure_text_pill(ctx: cairo.Context, text: str, max_width: float | None = None) -> tuple[float, float, str]:
+	return measure_icon_pill(ctx, text, has_icon=True, max_width=max_width)
+
+
+def _draw_icon_pill(
+	ctx: cairo.Context,
+	x: float,
+	y: float,
+	text: str,
+	icon_drawer: Callable[[float, float], None],
+	max_width: float | None = None,
+) -> float:
+	return draw_icon_pill(ctx, x, y, text, icon_drawer=icon_drawer, max_width=max_width)
 
 
 def measure_branch_pill(ctx: cairo.Context, branch_name: str, max_width: float | None = None) -> tuple[float, float, str]:

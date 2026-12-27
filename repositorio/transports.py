@@ -283,8 +283,13 @@ def collect_avatar_info(event: BaseEvent) -> dict[str, tuple[str, str]]:
 			_record(event.reply_to_author)
 	elif isinstance(event, ReleaseEvent):
 		_record(event.author)
-	elif isinstance(event, NoticeEvent) and event.author is not None:
-		_record(event.author)
+	elif isinstance(event, NoticeEvent):
+		if event.author is not None:
+			_record(event.author)
+		if event.target is not None and event.target.avatar_url:
+			tkey = event.target.avatar_key or f"target:{event.target.label.lower()}"
+			prev_url, prev_fb = users.get(tkey, ("", ""))
+			users[tkey] = (prev_url or event.target.avatar_url, prev_fb)
 	return users
 
 
@@ -837,7 +842,8 @@ def build_event_og_metadata(event: BaseEvent, tr: Translator) -> tuple[str, str]
 		return spec.build_og_metadata(event, tr)
 	if isinstance(event, NoticeEvent):
 		site = event.site_name or event.source
-		title = _truncate_og(event.og_title or event.title or site, 76)
+		fallback = event.target.label if event.target is not None else site
+		title = _truncate_og(event.og_title or event.title or fallback, 76)
 		return site, title
 	if not hasattr(event, "repository"):
 		site = event_source_name(event)
@@ -901,6 +907,96 @@ def png_to_webp_sticker(image_bytes: bytes) -> bytes:
 	out = io.BytesIO()
 	img.save(out, format="WEBP", quality=90, method=4)
 	return out.getvalue()
+
+
+_PING_HANDLE_RE = re.compile(r"^[A-Za-z0-9_]{2,32}$")
+_PING_SPLIT_RE = re.compile(r"[\s,;]+")
+
+
+def parse_event_pings(raw: str) -> dict[str, list[str]]:
+	"""Parse stored JSON ``{event_key: ['@user', ...]}`` safely."""
+	text = (raw or "").strip()
+	if not text or text == "{}":
+		return {}
+	try:
+		data = json.loads(text)
+	except (json.JSONDecodeError, TypeError):
+		return {}
+	if not isinstance(data, dict):
+		return {}
+	out: dict[str, list[str]] = {}
+	for k, v in data.items():
+		key = str(k).strip().lower()
+		if not key or not isinstance(v, list):
+			continue
+		handles: list[str] = []
+		seen: set[str] = set()
+		for item in v:
+			clean = str(item).strip().lstrip("@")
+			if not clean or not _PING_HANDLE_RE.match(clean):
+				continue
+			low = clean.lower()
+			if low in seen:
+				continue
+			seen.add(low)
+			handles.append(f"@{clean}")
+		if handles:
+			out[key] = handles
+	return out
+
+
+def serialize_event_pings(pings: dict[str, list[str]]) -> str:
+	"""Serialize ``{event_key: ['@user', ...]}`` deterministically without empty entries."""
+	cleaned: dict[str, list[str]] = {}
+	for k, v in sorted(pings.items()):
+		key = str(k).strip().lower()
+		if not key or not v:
+			continue
+		seen: set[str] = set()
+		handles: list[str] = []
+		for item in v:
+			clean = str(item).strip().lstrip("@")
+			if not clean or not _PING_HANDLE_RE.match(clean):
+				continue
+			low = clean.lower()
+			if low not in seen:
+				seen.add(low)
+				handles.append(f"@{clean}")
+		if handles:
+			cleaned[key] = handles
+	return json.dumps(cleaned, ensure_ascii=False) if cleaned else "{}"
+
+
+def normalize_ping_handles(raw_text: str) -> list[str]:
+	"""Extract deduplicated ``@username`` handles from free-form user input."""
+	handles: list[str] = []
+	seen: set[str] = set()
+	for tok in _PING_SPLIT_RE.split((raw_text or "").strip()):
+		clean = tok.strip().lstrip("@")
+		if not clean or not _PING_HANDLE_RE.match(clean):
+			continue
+		low = clean.lower()
+		if low not in seen:
+			seen.add(low)
+			handles.append(f"@{clean}")
+	return handles
+
+
+def resolve_subscription_event_pings(event_pings_raw: str, event_type: str) -> list[str]:
+	"""Return deduplicated handles configured for ``all`` plus *event_type* on a binding."""
+	pings = parse_event_pings(event_pings_raw)
+	if not pings:
+		return []
+	ev_key = (event_type or "").strip().lower()
+	merged: list[str] = []
+	seen: set[str] = set()
+	for key in ("all", ev_key):
+		for handle in pings.get(key, ()):
+			low = handle.lower()
+			if low not in seen:
+				seen.add(low)
+				merged.append(handle)
+	return merged
 
 
 def resolve_event_mentions(event: BaseEvent, user_map: dict[str, str]) -> list[str]:
@@ -1099,8 +1195,12 @@ def build_event_text_message(
 		if event.header_tag:
 			head += f", <code>{escape(event.header_tag)}</code>"
 		lines.append(head)
-		title_esc = escape(event.title)
-		lines.append(f'<a href="{escape(event.url)}">{title_esc}</a>' if event.url else title_esc)
+		headline = event.title or (event.target.label if event.target is not None else "")
+		if headline:
+			title_esc = escape(headline)
+			lines.append(f'<a href="{escape(event.url)}">{title_esc}</a>' if event.url else title_esc)
+		if event.target is not None and event.target.sublabel and headline == event.target.label:
+			lines.append(escape(event.target.sublabel))
 		if event.body:
 			lines.append(escape(_truncate_og(event.body, 320)))
 		for label, value in event.meta_lines:
@@ -1914,12 +2014,20 @@ class TelegramTransport:
 		reply_to_id = await self._resolve_reply_message_id(chat_id, event)
 
 		mentions: list[str] = []
+		seen_mentions: set[str] = set()
 		if self._db is not None:
 			try:
 				user_map = await self._db.get_user_mapping_map()
-				mentions = resolve_event_mentions(event, user_map)
+				for m in resolve_event_mentions(event, user_map):
+					if m.lower() not in seen_mentions:
+						seen_mentions.add(m.lower())
+						mentions.append(m)
 			except Exception:
 				log.debug("Failed to resolve user mappings", exc_info=True)
+		for m in resolve_subscription_event_pings(sub.event_pings, get_event_type_name(event)):
+			if m.lower() not in seen_mentions:
+				seen_mentions.add(m.lower())
+				mentions.append(m)
 
 		silent = resolve_disable_notification(sub.silent_mode, event, has_mentions=bool(mentions))
 		thread_id = sub.thread_id if sub.thread_id > 0 else None

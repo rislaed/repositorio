@@ -34,6 +34,9 @@ from ..transports import (
 	VALID_EVENTS,
 	build_dry_run_event,
 	mask_subscription_target,
+	normalize_ping_handles,
+	parse_event_pings,
+	serialize_event_pings,
 )
 from ..utils.text import strip_telegram_html
 
@@ -648,10 +651,14 @@ def build_binding_options_view(
 			opt_btns.append(
 				InlineKeyboardButton(text=tr.t("bot.cfg_btn_diff_toggle", state=diff_state), callback_data=f"{prefix}:diff:{sub.id}")
 			)
+		pings_map = parse_event_pings(sub.event_pings)
+		ping_total = len({h.lower() for handles in pings_map.values() for h in handles})
+		ping_badge = f" ({ping_total})" if ping_total else ""
 		opt_btns.extend([
 			InlineKeyboardButton(text=tr.t("bot.cfg_btn_buttons_toggle", state=btn_state), callback_data=f"{prefix}:btns:{sub.id}"),
 			InlineKeyboardButton(text=tr.t("bot.cfg_btn_silent", mode=silent_label), callback_data=f"{prefix}:sil:{sub.id}"),
 			InlineKeyboardButton(text=tr.t("bot.cfg_btn_lang", lang=lang_label), callback_data=f"{prefix}:lng:{sub.id}"),
+			InlineKeyboardButton(text=tr.t("bot.cfg_btn_pings", badge=ping_badge), callback_data=f"{prefix}:pgs:{sub.id}"),
 		])
 		rows = [opt_btns[i : i + 2] for i in range(0, len(opt_btns), 2)]
 	else:
@@ -661,6 +668,98 @@ def build_binding_options_view(
 		])
 	rows.append([InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data=f"{prefix}:sub:{sub.id}")])
 	return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _ping_event_label(platform: str, event_key: str, tr: Translator) -> str:
+	if event_key == "all":
+		return tr.t("bot.cfg_pings_all")
+	return get_event_label(platform, event_key, tr)
+
+
+def build_binding_pings_view(
+	repo: Repository,
+	sub: Subscription,
+	tr: Translator,
+	*,
+	prefix: str = "cfg",
+) -> tuple[str, InlineKeyboardMarkup]:
+	"""Render per-event ping configuration submenu (``all`` + each platform event)."""
+	pings = parse_event_pings(sub.event_pings)
+	valid_events = get_platform_events(repo.platform)
+	ordered_keys = ("all",) + valid_events
+
+	lines = [tr.t("bot.cfg_pings_title", id=sub.id, repo=format_repo_link(repo.platform, repo.full_name))]
+	if pings:
+		for key in ordered_keys:
+			handles = pings.get(key)
+			if handles:
+				lbl = _ping_event_label(repo.platform, key, tr)
+				lines.append(f"• {escape(lbl)}: <code>{escape(' '.join(handles))}</code>")
+		for key, handles in pings.items():
+			if key not in ordered_keys and handles:
+				lines.append(f"• {escape(key)}: <code>{escape(' '.join(handles))}</code>")
+	else:
+		lines.append(tr.t("bot.cfg_pings_empty"))
+
+	ev_buttons: list[InlineKeyboardButton] = []
+	for key in valid_events:
+		handles = pings.get(key, ())
+		lbl = _ping_event_label(repo.platform, key, tr)
+		badge = f" ({len(handles)})" if handles else ""
+		ev_buttons.append(InlineKeyboardButton(text=f"{lbl}{badge}", callback_data=f"{prefix}:pge:{sub.id}:{key}"))
+
+	all_handles = pings.get("all", ())
+	all_badge = f" ({len(all_handles)})" if all_handles else ""
+	all_btn = InlineKeyboardButton(
+		text=f"{tr.t('bot.cfg_pings_all')}{all_badge}",
+		callback_data=f"{prefix}:pge:{sub.id}:all",
+	)
+	rows: list[list[InlineKeyboardButton]] = [[all_btn]]
+	if any(len(b.text) > 16 for b in ev_buttons):
+		rows.extend([[btn] for btn in ev_buttons])
+	else:
+		rows.extend([ev_buttons[i : i + 2] for i in range(0, len(ev_buttons), 2)])
+
+	footer: list[InlineKeyboardButton] = []
+	if pings:
+		footer.append(InlineKeyboardButton(text=tr.t("bot.cfg_pings_btn_clear_all"), callback_data=f"{prefix}:pgclr:{sub.id}"))
+	footer.append(InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data=f"{prefix}:opts:{sub.id}"))
+	rows.append(footer)
+	return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_binding_ping_event_view(
+	repo: Repository,
+	sub: Subscription,
+	event_key: str,
+	tr: Translator,
+	*,
+	prefix: str = "cfg",
+) -> tuple[str, InlineKeyboardMarkup]:
+	"""Render handles list and add/remove controls for a single event ping rule."""
+	norm_key = (event_key or "all").strip().lower()
+	pings = parse_event_pings(sub.event_pings)
+	handles = pings.get(norm_key, [])
+	ev_label = _ping_event_label(repo.platform, norm_key, tr)
+	lines = [tr.t("bot.cfg_pings_event_title", event=escape(ev_label), id=sub.id, repo=format_repo_link(repo.platform, repo.full_name))]
+	if handles:
+		lines.append(f"<code>{escape(' '.join(handles))}</code>")
+	else:
+		lines.append(tr.t("bot.cfg_pings_event_empty"))
+
+	rows: list[list[InlineKeyboardButton]] = []
+	rem_btns = [
+		InlineKeyboardButton(text=f"❌ {h}", callback_data=f"{prefix}:pgd:{sub.id}:{norm_key}:{idx}")
+		for idx, h in enumerate(handles)
+	]
+	rows.extend([rem_btns[i : i + 2] for i in range(0, len(rem_btns), 2)])
+
+	action_row = [InlineKeyboardButton(text=tr.t("bot.cfg_pings_btn_add"), callback_data=f"{prefix}:pga:{sub.id}:{norm_key}")]
+	if handles:
+		action_row.append(InlineKeyboardButton(text=tr.t("bot.cfg_pings_btn_clear"), callback_data=f"{prefix}:pgc:{sub.id}:{norm_key}"))
+	rows.append(action_row)
+	rows.append([InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data=f"{prefix}:pgs:{sub.id}")])
+	return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def build_batch_detail_view(
@@ -1217,6 +1316,114 @@ async def handle_filter_callback(
 		await callback.answer()
 		return True
 
+	if action == "pgs" and sub_id is not None:
+		pair = await _load_scoped_sub(db, sub_id, expected_chat_id)
+		if pair is None:
+			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
+			return True
+		repo, sub = pair
+		text, markup = build_binding_pings_view(repo, sub, tr, prefix=prefix)
+		if msg:
+			await safe_edit_message(msg, text, markup)
+		await callback.answer()
+		return True
+
+	if action == "pgclr" and sub_id is not None:
+		pair = await _load_scoped_sub(db, sub_id, expected_chat_id)
+		if pair is None:
+			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
+			return True
+		repo, sub = pair
+		await db.update_subscription_event_pings_by_id(sub.id, "{}")
+		sub.event_pings = "{}"
+		text, markup = build_binding_pings_view(repo, sub, tr, prefix=prefix)
+		if msg:
+			await safe_edit_message(msg, text, markup)
+		await callback.answer()
+		return True
+
+	if action == "pge" and sub_id is not None and len(parts) >= 4:
+		pair = await _load_scoped_sub(db, sub_id, expected_chat_id)
+		if pair is None:
+			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
+			return True
+		repo, sub = pair
+		ev_key = parts[3].strip().lower()
+		valid = ("all",) + get_platform_events(repo.platform)
+		if ev_key not in valid:
+			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
+			return True
+		text, markup = build_binding_ping_event_view(repo, sub, ev_key, tr, prefix=prefix)
+		if msg:
+			await safe_edit_message(msg, text, markup)
+		await callback.answer()
+		return True
+
+	if action == "pga" and sub_id is not None and len(parts) >= 4:
+		pair = await _load_scoped_sub(db, sub_id, expected_chat_id)
+		if pair is None or msg is None:
+			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
+			return True
+		repo, _sub = pair
+		ev_key = parts[3].strip().lower()
+		valid = ("all",) + get_platform_events(repo.platform)
+		if ev_key not in valid:
+			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
+			return True
+		_pending_inputs[(msg.chat.id, callback.from_user.id)] = PendingRuleInput(
+			sub_id=sub_id,
+			kind=f"ping:{ev_key}",
+			prefix=prefix,
+			back_cb=f"{prefix}:pge:{sub_id}:{ev_key}",
+		)
+		ev_label = _ping_event_label(repo.platform, ev_key, tr)
+		await msg.answer(tr.t("bot.cfg_pings_prompt", event=escape(ev_label)), reply_markup=ForceReply(selective=True))
+		await callback.answer()
+		return True
+
+	if action == "pgc" and sub_id is not None and len(parts) >= 4:
+		pair = await _load_scoped_sub(db, sub_id, expected_chat_id)
+		if pair is None:
+			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
+			return True
+		repo, sub = pair
+		ev_key = parts[3].strip().lower()
+		pings = parse_event_pings(sub.event_pings)
+		pings.pop(ev_key, None)
+		serialized = serialize_event_pings(pings)
+		await db.update_subscription_event_pings_by_id(sub.id, serialized)
+		sub.event_pings = serialized
+		text, markup = build_binding_ping_event_view(repo, sub, ev_key, tr, prefix=prefix)
+		if msg:
+			await safe_edit_message(msg, text, markup)
+		await callback.answer()
+		return True
+
+	if action == "pgd" and sub_id is not None and len(parts) >= 5:
+		pair = await _load_scoped_sub(db, sub_id, expected_chat_id)
+		idx = _safe_int(parts[4])
+		if pair is None or idx is None:
+			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
+			return True
+		repo, sub = pair
+		ev_key = parts[3].strip().lower()
+		pings = parse_event_pings(sub.event_pings)
+		handles = list(pings.get(ev_key, []))
+		if 0 <= idx < len(handles):
+			handles.pop(idx)
+			if handles:
+				pings[ev_key] = handles
+			else:
+				pings.pop(ev_key, None)
+			serialized = serialize_event_pings(pings)
+			await db.update_subscription_event_pings_by_id(sub.id, serialized)
+			sub.event_pings = serialized
+		text, markup = build_binding_ping_event_view(repo, sub, ev_key, tr, prefix=prefix)
+		if msg:
+			await safe_edit_message(msg, text, markup)
+		await callback.answer()
+		return True
+
 	if action == "thr" and sub_id is not None:
 		pair = await _load_scoped_sub(db, sub_id, expected_chat_id)
 		if pair is None or msg is None:
@@ -1713,6 +1920,38 @@ async def handle_pending_rule_input(message: Message, db: Database) -> bool:
 	if raw_text.startswith("/"):
 		_pending_inputs.pop(key, None)
 		return False
+
+	if pending.kind.startswith("ping:"):
+		ev_key = pending.kind.split(":", 1)[1].strip().lower()
+		pair = await db.get_subscription_by_id(pending.sub_id)
+		if pair is None:
+			_pending_inputs.pop(key, None)
+			await message.answer(tr.t("bot.cfg_missing_item"))
+			return True
+		repo, sub = pair
+		pings = parse_event_pings(sub.event_pings)
+		if raw_text.lower() in ("clear", "reset", "none", "-"):
+			pings.pop(ev_key, None)
+			_pending_inputs.pop(key, None)
+		else:
+			new_handles = normalize_ping_handles(raw_text)
+			if not new_handles:
+				await message.answer(tr.t("bot.cfg_pings_invalid"), reply_markup=ForceReply(selective=True))
+				return True
+			existing = list(pings.get(ev_key, []))
+			seen_low = {h.lower() for h in existing}
+			for handle in new_handles:
+				if handle.lower() not in seen_low:
+					seen_low.add(handle.lower())
+					existing.append(handle)
+			pings[ev_key] = existing
+			_pending_inputs.pop(key, None)
+		serialized = serialize_event_pings(pings)
+		await db.update_subscription_event_pings_by_id(sub.id, serialized)
+		sub.event_pings = serialized
+		text, markup = build_binding_ping_event_view(repo, sub, ev_key, tr, prefix=pending.prefix)
+		await message.answer(text, reply_markup=markup)
+		return True
 
 	if pending.kind == "topic":
 		tid = _parse_topic_input(raw_text)

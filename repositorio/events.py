@@ -146,6 +146,19 @@ class CIStatusEvent(RepoEvent):
 
 
 @dataclass(slots=True)
+class NoticeTarget:
+	"""Visual subject/target block rendered above the footer (comment-reply style)."""
+	label: str
+	sublabel: str = ""
+	ref: str = ""
+	avatar_key: str = ""
+	avatar_url: str = ""
+	avatar_circle: bool = False
+	icon_name: str = ""
+	icon_color: tuple[float, float, float] | None = None
+
+
+@dataclass(slots=True)
 class NoticeEvent(BaseEvent):
 	"""Generic rich card event reusable by core and extensions."""
 	event_type: ClassVar[str] = "notice"
@@ -155,10 +168,15 @@ class NoticeEvent(BaseEvent):
 	note: str = ""
 	author: UserInfo | None = None
 	action_label: str = ""
+	status: tuple[bool | None, str] | tuple[str, tuple[float, float, float], str] | None = None
 	accent_color: tuple[float, float, float] | None = None
 	header_tag: str = ""
-	badges: list[str] = field(default_factory=list)
+	header_icon: tuple[str, tuple[float, float, float]] | None = None
+	header_extra_tags: list[str | tuple[str, str, tuple[float, float, float]]] = field(default_factory=list)
+	badges: list[str | tuple[str, str, tuple[float, float, float]]] = field(default_factory=list)
+	mono_ref: str = ""
 	meta_lines: list[tuple[str, str]] = field(default_factory=list)
+	target: NoticeTarget | None = None
 	url: str = ""
 	buttons: list[tuple[str, str]] = field(default_factory=list)
 	site_name: str = ""

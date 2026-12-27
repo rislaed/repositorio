@@ -11,14 +11,18 @@ import cairo
 
 from ..consts import ICONS_DIR
 
-_TOKEN_RE = re.compile(r"[MmLlHhVvCcZzAa]|-?\d*\.?\d+(?:[eE][+-]?\d+)?")
-_NUM_RE = re.compile(r"-?\d*\.?\d+(?:[eE][+-]?\d+)?")
+_TOKEN_RE = re.compile(r"[MmLlHhVvCcSsQqAaZz]|-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?")
+_NUM_RE = re.compile(r"-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?")
 
 
 @dataclass(slots=True)
 class _SvgPrimitive:
 	kind: str
 	attrs: dict[str, str]
+	fill: str
+	stroke: str
+	stroke_width: float
+	fill_rule: str
 
 
 @dataclass(slots=True)
@@ -30,6 +34,86 @@ class _SvgDoc:
 
 
 _svg_cache: dict[Path, _SvgDoc] = {}
+_dynamic_svgs: dict[str, _SvgDoc] = {}
+_extra_icons_dirs: list[Path] = []
+_VIEWBOX_SPLIT_RE = re.compile(r"[\s,]+")
+
+
+def register_icons_dir(icons_dir: Path) -> None:
+	"""Register an additional directory of SVG icons for pill/card rendering (idempotent)."""
+	resolved = Path(icons_dir).resolve()
+	if resolved not in _extra_icons_dirs:
+		_extra_icons_dirs.append(resolved)
+
+
+def _resolve_icon_path(icon_name: str, icons_dir: Path) -> Path | None:
+	primary = icons_dir / f"{icon_name}.svg"
+	if primary.exists():
+		return primary
+	for extra_dir in _extra_icons_dirs:
+		candidate = extra_dir / f"{icon_name}.svg"
+		if candidate.exists():
+			return candidate
+	return None
+
+
+def _parse_svg_root(root: ET.Element) -> _SvgDoc:
+	vb_raw = (root.attrib.get("viewBox") or "0 0 16 16").strip()
+	vb = [p for p in _VIEWBOX_SPLIT_RE.split(vb_raw) if p]
+	vw = float(vb[2]) if len(vb) >= 4 else 16.0
+	vh = float(vb[3]) if len(vb) >= 4 else 16.0
+	root_sw = float(root.attrib.get("stroke-width", "1.5") or 1.5)
+	root_fill = root.attrib.get("fill", "none").strip().lower()
+	root_stroke = root.attrib.get("stroke", "currentColor").strip()
+	root_fill_rule = root.attrib.get("fill-rule", "nonzero").strip().lower()
+
+	elements: list[_SvgPrimitive] = []
+
+	def _collect(node: ET.Element, cur_fill: str, cur_stroke: str, cur_sw: float, cur_rule: str) -> None:
+		for elem in node:
+			tag = elem.tag.split("}")[-1]
+			fill = elem.attrib.get("fill", cur_fill).strip().lower()
+			stroke = elem.attrib.get("stroke", cur_stroke).strip()
+			sw_raw = elem.attrib.get("stroke-width")
+			sw = float(sw_raw) if sw_raw else cur_sw
+			rule = elem.attrib.get("fill-rule", cur_rule).strip().lower()
+			if tag == "g":
+				_collect(elem, fill, stroke, sw, rule)
+			elif tag in ("path", "rect", "circle", "line", "polyline", "polygon"):
+				elements.append(_SvgPrimitive(
+					kind=tag,
+					attrs=dict(elem.attrib),
+					fill=fill,
+					stroke=stroke,
+					stroke_width=sw,
+					fill_rule=rule,
+				))
+
+	_collect(root, root_fill, root_stroke, root_sw, root_fill_rule)
+	return _SvgDoc(width=max(1e-3, vw), height=max(1e-3, vh), stroke_width=root_sw, elements=elements)
+
+
+def register_svg_icon_xml(icon_name: str, svg_xml: str) -> bool:
+	"""Parse and register a raw SVG XML string under *icon_name* (overrides file-based icons)."""
+	name = (icon_name or "").strip()
+	xml_text = (svg_xml or "").strip()
+	if not name or not xml_text:
+		return False
+	try:
+		root = ET.fromstring(xml_text)
+	except ET.ParseError:
+		return False
+	_dynamic_svgs[name] = _parse_svg_root(root)
+	return True
+
+
+def has_svg_icon(icon_name: str | None, icons_dir: Path = ICONS_DIR) -> bool:
+	"""Return True if *icon_name* resolves to a registered XML icon or SVG file."""
+	if not icon_name:
+		return False
+	if icon_name in _dynamic_svgs:
+		return True
+	return _resolve_icon_path(icon_name, icons_dir) is not None
 
 
 def clear_svg_cache() -> None:
@@ -43,18 +127,7 @@ def _parse_svg(svg_path: Path) -> _SvgDoc | None:
 		return None
 
 	root = ET.parse(svg_path).getroot()
-	vb = (root.attrib.get("viewBox") or "0 0 16 16").split()
-	vw = float(vb[2]) if len(vb) >= 4 else 16.0
-	vh = float(vb[3]) if len(vb) >= 4 else 16.0
-	sw = float(root.attrib.get("stroke-width", "1.5"))
-
-	elements: list[_SvgPrimitive] = []
-	for elem in root:
-		tag = elem.tag.split("}")[-1]
-		if tag in ("path", "rect", "circle", "line", "polyline", "polygon"):
-			elements.append(_SvgPrimitive(kind=tag, attrs=dict(elem.attrib)))
-
-	doc = _SvgDoc(width=vw, height=vh, stroke_width=sw, elements=elements)
+	doc = _parse_svg_root(root)
 	_svg_cache[svg_path] = doc
 	return doc
 
@@ -136,12 +209,23 @@ def _trace_svg_path(ctx: cairo.Context, d: str) -> None:
 	cmd = ""
 	cx, cy = 0.0, 0.0
 	sx, sy = 0.0, 0.0
+	prev_ctrl: tuple[float, float] | None = None
+	prev_cmd = ""
 
 	def _next_float() -> float:
 		nonlocal idx
 		val = float(tokens[idx])
 		idx += 1
 		return val
+
+	def _next_flag() -> bool:
+		nonlocal idx
+		tok = tokens[idx]
+		if len(tok) > 1 and tok[0] in ("0", "1"):
+			tokens[idx] = tok[1:]
+			return tok[0] == "1"
+		idx += 1
+		return bool(int(float(tok)))
 
 	while idx < len(tokens):
 		tok = tokens[idx]
@@ -151,59 +235,113 @@ def _trace_svg_path(ctx: cairo.Context, d: str) -> None:
 			if cmd in ("Z", "z"):
 				ctx.close_path()
 				cx, cy = sx, sy
+				prev_ctrl = None
+				prev_cmd = cmd
 			continue
 
 		if cmd == "M":
 			cx, cy = _next_float(), _next_float()
 			sx, sy = cx, cy
 			ctx.move_to(cx, cy)
+			prev_ctrl = None
+			prev_cmd = cmd
 			cmd = "L"
 		elif cmd == "m":
 			cx += _next_float()
 			cy += _next_float()
 			sx, sy = cx, cy
 			ctx.move_to(cx, cy)
+			prev_ctrl = None
+			prev_cmd = cmd
 			cmd = "l"
 		elif cmd == "L":
 			cx, cy = _next_float(), _next_float()
 			ctx.line_to(cx, cy)
+			prev_ctrl = None
+			prev_cmd = cmd
 		elif cmd == "l":
 			cx += _next_float()
 			cy += _next_float()
 			ctx.line_to(cx, cy)
+			prev_ctrl = None
+			prev_cmd = cmd
 		elif cmd == "H":
 			cx = _next_float()
 			ctx.line_to(cx, cy)
+			prev_ctrl = None
+			prev_cmd = cmd
 		elif cmd == "h":
 			cx += _next_float()
 			ctx.line_to(cx, cy)
+			prev_ctrl = None
+			prev_cmd = cmd
 		elif cmd == "V":
 			cy = _next_float()
 			ctx.line_to(cx, cy)
+			prev_ctrl = None
+			prev_cmd = cmd
 		elif cmd == "v":
 			cy += _next_float()
 			ctx.line_to(cx, cy)
+			prev_ctrl = None
+			prev_cmd = cmd
 		elif cmd == "C":
 			x1, y1 = _next_float(), _next_float()
 			x2, y2 = _next_float(), _next_float()
 			cx, cy = _next_float(), _next_float()
 			ctx.curve_to(x1, y1, x2, y2, cx, cy)
+			prev_ctrl = (x2, y2)
+			prev_cmd = cmd
 		elif cmd == "c":
 			x1, y1 = cx + _next_float(), cy + _next_float()
 			x2, y2 = cx + _next_float(), cy + _next_float()
 			cx += _next_float()
 			cy += _next_float()
 			ctx.curve_to(x1, y1, x2, y2, cx, cy)
+			prev_ctrl = (x2, y2)
+			prev_cmd = cmd
+		elif cmd in ("S", "s"):
+			if prev_cmd in ("C", "c", "S", "s") and prev_ctrl is not None:
+				x1, y1 = 2 * cx - prev_ctrl[0], 2 * cy - prev_ctrl[1]
+			else:
+				x1, y1 = cx, cy
+			if cmd == "S":
+				x2, y2 = _next_float(), _next_float()
+				nx, ny = _next_float(), _next_float()
+			else:
+				x2, y2 = cx + _next_float(), cy + _next_float()
+				nx, ny = cx + _next_float(), cy + _next_float()
+			ctx.curve_to(x1, y1, x2, y2, nx, ny)
+			prev_ctrl = (x2, y2)
+			prev_cmd = cmd
+			cx, cy = nx, ny
+		elif cmd in ("Q", "q"):
+			if cmd == "Q":
+				qx, qy = _next_float(), _next_float()
+				nx, ny = _next_float(), _next_float()
+			else:
+				qx, qy = cx + _next_float(), cy + _next_float()
+				nx, ny = cx + _next_float(), cy + _next_float()
+			c1x = cx + (2.0 / 3.0) * (qx - cx)
+			c1y = cy + (2.0 / 3.0) * (qy - cy)
+			c2x = nx + (2.0 / 3.0) * (qx - nx)
+			c2y = ny + (2.0 / 3.0) * (qy - ny)
+			ctx.curve_to(c1x, c1y, c2x, c2y, nx, ny)
+			prev_ctrl = (qx, qy)
+			prev_cmd = cmd
+			cx, cy = nx, ny
 		elif cmd in ("A", "a"):
 			rx, ry = _next_float(), _next_float()
 			rot = _next_float()
-			large = bool(int(_next_float()))
-			sweep = bool(int(_next_float()))
+			large = _next_flag()
+			sweep = _next_flag()
 			nx, ny = _next_float(), _next_float()
 			if cmd == "a":
 				nx += cx
 				ny += cy
 			_arc_to_bezier(ctx, cx, cy, rx, ry, rot, large, sweep, nx, ny)
+			prev_ctrl = None
+			prev_cmd = cmd
 			cx, cy = nx, ny
 		else:
 			idx += 1
@@ -218,21 +356,33 @@ def draw_svg_icon(
 	color: tuple[float, float, float],
 	icons_dir: Path = ICONS_DIR,
 ) -> bool:
-	"""Render a named SVG icon from *icons_dir* into *(x, y, size, size)* using *color*."""
-	doc = _parse_svg(icons_dir / f"{icon_name}.svg")
+	"""Render a named SVG icon from dynamic XML cache, *icons_dir*, or registered extension icon dirs."""
+	doc = _dynamic_svgs.get(icon_name)
+	if doc is None:
+		svg_path = _resolve_icon_path(icon_name, icons_dir)
+		doc = _parse_svg(svg_path) if svg_path is not None else None
 	if doc is None:
 		return False
 
+	scale = min(size / doc.width, size / doc.height)
+	ox = x + (size - doc.width * scale) / 2
+	oy = y + (size - doc.height * scale) / 2
+
 	ctx.save()
-	ctx.translate(x, y)
-	ctx.scale(size / doc.width, size / doc.height)
+	ctx.translate(ox, oy)
+	ctx.scale(scale, scale)
 	ctx.set_source_rgb(*color)
-	ctx.set_line_width(doc.stroke_width)
 	ctx.set_line_cap(cairo.LINE_CAP_ROUND)
 	ctx.set_line_join(cairo.LINE_JOIN_ROUND)
 
 	for elem in doc.elements:
+		has_fill = elem.fill not in ("", "none", "transparent")
+		has_stroke = elem.stroke.lower() not in ("", "none", "transparent")
+		if not has_fill and not has_stroke:
+			continue
+
 		a = elem.attrs
+		ctx.new_path()
 		if elem.kind == "path":
 			_trace_svg_path(ctx, a.get("d", ""))
 		elif elem.kind == "line":
@@ -265,7 +415,16 @@ def draw_svg_icon(
 					ctx.line_to(nums[i], nums[i + 1])
 				if elem.kind == "polygon":
 					ctx.close_path()
-		ctx.stroke()
+
+		if has_fill:
+			ctx.set_fill_rule(cairo.FILL_RULE_EVEN_ODD if elem.fill_rule == "evenodd" else cairo.FILL_RULE_WINDING)
+			if has_stroke:
+				ctx.fill_preserve()
+			else:
+				ctx.fill()
+		if has_stroke:
+			ctx.set_line_width(elem.stroke_width)
+			ctx.stroke()
 
 	ctx.restore()
 	return True

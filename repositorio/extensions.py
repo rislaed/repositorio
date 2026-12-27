@@ -28,6 +28,7 @@ from .database import Database, Repository, Subscription
 from .events import BaseEvent
 from .i18n import is_valid_language, register_locale_dir
 from .platforms import PlatformAdapter, register_platform
+from .renderer.svg_icons import register_icons_dir, register_svg_icon_xml
 from .registry import EVENTS, EventRegistry, EventSpec
 from .renderer.base import CardRenderer
 from .server import DeliveryDeduplicator
@@ -152,6 +153,14 @@ class AppContext:
 	def register_locales(self, locales_dir: Path | str) -> None:
 		"""Register a directory containing `*.toml` locale files merged into `repositorio.i18n`."""
 		register_locale_dir(Path(locales_dir))
+
+	def register_icons(self, icons_dir: Path | str) -> None:
+		"""Register a directory containing `*.svg` icons usable inside card pills."""
+		register_icons_dir(Path(icons_dir))
+
+	def register_icon_xml(self, icon_name: str, svg_xml: str) -> bool:
+		"""Register an SVG icon straight from raw XML (e.g. fetched from a platform API)."""
+		return register_svg_icon_xml(icon_name, svg_xml)
 
 	async def resolve_language(
 		self,

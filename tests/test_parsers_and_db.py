@@ -3435,7 +3435,8 @@ async def test_compact_ui_layouts_and_repo_delete_flow(tmp_path):
 			assert [b.callback_data for b in opt_rows[0]] == [f"cfg:fmt:{sub_id}", f"cfg:csz:{sub_id}"]
 			assert [b.callback_data for b in opt_rows[1]] == [f"cfg:diff:{sub_id}", f"cfg:btns:{sub_id}"]
 			assert [b.callback_data for b in opt_rows[2]] == [f"cfg:sil:{sub_id}", f"cfg:lng:{sub_id}"]
-			assert [b.callback_data for b in opt_rows[3]] == [f"cfg:sub:{sub_id}"]
+			assert [b.callback_data for b in opt_rows[3]] == [f"cfg:pgs:{sub_id}"]
+			assert [b.callback_data for b in opt_rows[4]] == [f"cfg:sub:{sub_id}"]
 			assert all(len(r) == 2 for r in opt_rows[:3])
 			assert ":" in opt_rows[0][0].text and ":" in opt_rows[0][1].text
 			assert ":" in opt_rows[1][0].text and ":" in opt_rows[1][1].text

@@ -2,7 +2,21 @@
 
 from __future__ import annotations
 from dataclasses import dataclass, field
-from typing import Union
+from typing import Any, ClassVar, Union
+
+
+@dataclass(slots=True)
+class BaseEvent:
+	"""Common base for all core and extension events."""
+	event_type: ClassVar[str] = "unknown"
+	extra: dict[str, Any] = field(default_factory=dict, kw_only=True)
+
+
+@dataclass(slots=True)
+class RepoEvent(BaseEvent):
+	"""Base class for repository-scoped Git events."""
+	repository: str
+	platform: str
 
 
 @dataclass(slots=True)
@@ -50,10 +64,9 @@ class CommitInfo:
 
 
 @dataclass(slots=True)
-class PushEvent:
+class PushEvent(RepoEvent):
 	"""One or more commits pushed to a branch."""
-	repository: str
-	platform: str
+	event_type: ClassVar[str] = "push"
 	branch: str
 	forced: bool
 	before_sha: str
@@ -66,10 +79,9 @@ class PushEvent:
 
 
 @dataclass(slots=True)
-class PullRequestEvent:
+class PullRequestEvent(RepoEvent):
 	"""A pull/merge request opened, merged, or closed."""
-	repository: str
-	platform: str
+	event_type: ClassVar[str] = "pull_request"
 	action: str  # "opened" | "merged" | "closed"
 	number: int
 	title: str
@@ -89,10 +101,9 @@ class PullRequestEvent:
 
 
 @dataclass(slots=True)
-class CommentEvent:
+class CommentEvent(RepoEvent):
 	"""A comment on a commit or pull request."""
-	repository: str
-	platform: str
+	event_type: ClassVar[str] = "comment"
 	context_type: str  # "commit" | "pull_request"
 	context_ref: str  # SHA (7+ chars) or PR number as string
 	context_branch: str
@@ -107,10 +118,9 @@ class CommentEvent:
 
 
 @dataclass(slots=True)
-class ReleaseEvent:
+class ReleaseEvent(RepoEvent):
 	"""A new release or tag published."""
-	repository: str
-	platform: str
+	event_type: ClassVar[str] = "release"
 	tag: str
 	name: str
 	body: str
@@ -122,10 +132,9 @@ class ReleaseEvent:
 
 
 @dataclass(slots=True)
-class CIStatusEvent:
+class CIStatusEvent(RepoEvent):
 	"""CI/CD pipeline status change."""
-	repository: str
-	platform: str
+	event_type: ClassVar[str] = "ci_status"
 	context_type: str  # "commit" | "pull_request"
 	context_ref: str
 	branch: str
@@ -136,6 +145,28 @@ class CIStatusEvent:
 	trigger_actor: str = ""
 
 
+@dataclass(slots=True)
+class NoticeEvent(BaseEvent):
+	"""Generic rich card event reusable by core and extensions."""
+	event_type: ClassVar[str] = "notice"
+	source: str
+	title: str
+	body: str = ""
+	note: str = ""
+	author: UserInfo | None = None
+	action_label: str = ""
+	accent_color: tuple[float, float, float] | None = None
+	header_tag: str = ""
+	badges: list[str] = field(default_factory=list)
+	meta_lines: list[tuple[str, str]] = field(default_factory=list)
+	url: str = ""
+	buttons: list[tuple[str, str]] = field(default_factory=list)
+	site_name: str = ""
+	og_title: str = ""
+	silent: bool = False
+	emoji: str = "ℹ️"
+
+
 RepositoryEvent = Union[
 	PushEvent,
 	PullRequestEvent,
@@ -143,6 +174,7 @@ RepositoryEvent = Union[
 	ReleaseEvent,
 	CIStatusEvent,
 ]
+AnyEvent = BaseEvent
 
 
 def _user_to_dict(user: UserInfo) -> dict:
@@ -165,7 +197,7 @@ def _user_from_dict(data: dict) -> UserInfo:
 
 def push_event_to_dict(event: PushEvent) -> dict:
 	"""Serialize a PushEvent into a JSON-compatible dictionary for persistent diff storage."""
-	return {
+	payload = {
 		"repository": event.repository,
 		"platform": event.platform,
 		"branch": event.branch,
@@ -203,6 +235,9 @@ def push_event_to_dict(event: PushEvent) -> dict:
 			for c in event.commits
 		],
 	}
+	if event.extra:
+		payload["extra"] = dict(event.extra)
+	return payload
 
 
 def push_event_from_dict(data: dict) -> PushEvent:
@@ -233,6 +268,7 @@ def push_event_from_dict(data: dict) -> PushEvent:
 		)
 		for c in (data.get("commits") or [])
 	]
+	raw_extra = data.get("extra")
 	return PushEvent(
 		repository=str(data.get("repository") or ""),
 		platform=str(data.get("platform") or "github"),
@@ -245,4 +281,5 @@ def push_event_from_dict(data: dict) -> PushEvent:
 		additions=int(data.get("additions") or 0),
 		deletions=int(data.get("deletions") or 0),
 		url=str(data.get("url") or ""),
+		extra=dict(raw_extra) if isinstance(raw_extra, dict) else {},
 	)

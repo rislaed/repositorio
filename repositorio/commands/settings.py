@@ -15,7 +15,7 @@ from aiogram.types import CallbackQuery, ForceReply, InlineKeyboardButton, Inlin
 
 from ..database import Database, Repository, Subscription
 from ..i18n import Translator, get_user_translator
-from ..platforms import format_repo_link, get_platform
+from ..platforms import PLATFORMS, format_repo_link, get_platform, get_platform_events
 from ..transports import VALID_EVENTS, build_dry_run_event, mask_subscription_target, parse_discord_webhook_url
 from ..utils.restrictions import OwnerOnly
 from .filters_ui import (
@@ -530,14 +530,15 @@ async def cmd_discord(message: Message):
 	elif event_args[0].lower() == "all":
 		events_str = "all"
 	else:
-		valid_set = set(VALID_EVENTS)
+		plat_events = get_platform_events(repo.platform)
+		valid_set = set(plat_events)
 		selected = []
 		for token in event_args:
 			ev = token.lower()
 			if ev in valid_set and ev not in selected:
 				selected.append(ev)
 		if not selected:
-			await message.answer(tr.t("bot.events_invalid", valid=", ".join(VALID_EVENTS)))
+			await message.answer(tr.t("bot.events_invalid", valid=", ".join(plat_events)))
 			return
 		events_str = json.dumps(selected)
 
@@ -1497,13 +1498,17 @@ async def _handle_manual_add_callback(
 	sub_act = parts[2] if len(parts) > 2 else "open"
 
 	if sub_act == "open":
-		markup = InlineKeyboardMarkup(inline_keyboard=[
-			[
-				InlineKeyboardButton(text="🐙 GitHub", callback_data="cfg:manual:plat:github"),
-				InlineKeyboardButton(text="🦊 GitLab", callback_data="cfg:manual:plat:gitlab"),
-			],
-			[InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data="cfg:add:open")],
-		])
+		plat_btns = [
+			InlineKeyboardButton(
+				text=f"{adapter.icon} {adapter.display_name}".strip(),
+				callback_data=f"cfg:manual:plat:{adapter.name}",
+			)
+			for adapter in PLATFORMS.values()
+			if adapter.supports_manual_add
+		]
+		rows = [plat_btns[i : i + 2] for i in range(0, len(plat_btns), 2)]
+		rows.append([InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data="cfg:add:open")])
+		markup = InlineKeyboardMarkup(inline_keyboard=rows)
 		if msg:
 			await safe_edit_message(msg, tr.t("bot.manual_pick_platform"), markup)
 		await callback.answer()

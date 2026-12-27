@@ -1,4 +1,4 @@
-"""Event card renderer — dispatches events to specialised card renderers."""
+"""Event card renderer — unified registry dispatch over `CardRenderer` subclasses."""
 
 from __future__ import annotations
 import random
@@ -6,17 +6,44 @@ import random
 import cairo
 
 from ..events import (
+	BaseEvent,
 	CIStatusEvent,
 	CommentEvent,
+	NoticeEvent,
 	PullRequestEvent,
 	PushEvent,
 	ReleaseEvent,
-	RepositoryEvent,
 )
+from ..registry import EVENTS, EventSpec
+from .base import CardContext, CardRenderer
+from .ci_status import CIStatusCardRenderer
+from .comment import CommentCardRenderer
+from .commit import CommitCardRenderer, MultiCommitCardRenderer, SingleCommitCardRenderer
+from .notice import NoticeCardRenderer
+from .pull_request import PullRequestCardRenderer
+from .release import ReleaseCardRenderer
+
+
+def register_builtin_renderers() -> None:
+	"""Register core card renderers in the shared `EVENTS` registry (idempotent)."""
+	defaults = (
+		EventSpec(event_type="push", event_class=PushEvent, renderer=CommitCardRenderer),
+		EventSpec(event_type="pull_request", event_class=PullRequestEvent, renderer=PullRequestCardRenderer),
+		EventSpec(event_type="comment", event_class=CommentEvent, renderer=CommentCardRenderer),
+		EventSpec(event_type="release", event_class=ReleaseEvent, renderer=ReleaseCardRenderer),
+		EventSpec(event_type="ci_status", event_class=CIStatusEvent, renderer=CIStatusCardRenderer),
+		EventSpec(event_type="notice", event_class=NoticeEvent, renderer=NoticeCardRenderer),
+	)
+	for spec in defaults:
+		if EVENTS.get(spec.event_type) is None:
+			EVENTS.register(spec)
+
+
+register_builtin_renderers()
 
 
 def render_event(
-	event: RepositoryEvent,
+	event: BaseEvent,
 	avatars: dict[str, cairo.ImageSurface | None],
 	tail_rng: random.Random | None = None,
 	lang: str = "en",
@@ -24,24 +51,29 @@ def render_event(
 	diff_file_index: int = 0,
 	min_size_mode: str = "auto",
 ) -> bytes:
-	"""Render any repository event as a PNG image card. Returns PNG bytes."""
-	if isinstance(event, PushEvent):
-		from .commit import render_push_card
-		return render_push_card(
-			event, avatars, tail_rng=tail_rng, lang=lang,
-			show_diff=show_diff, diff_file_index=diff_file_index,
-			min_size_mode=min_size_mode,
-		)
-	elif isinstance(event, PullRequestEvent):
-		from .pull_request import render_pull_request_card
-		return render_pull_request_card(event, avatars, tail_rng=tail_rng, lang=lang, min_size_mode=min_size_mode)
-	elif isinstance(event, CommentEvent):
-		from .comment import render_comment_card
-		return render_comment_card(event, avatars, tail_rng=tail_rng, lang=lang, min_size_mode=min_size_mode)
-	elif isinstance(event, ReleaseEvent):
-		from .release import render_release_card
-		return render_release_card(event, avatars, tail_rng=tail_rng, lang=lang, min_size_mode=min_size_mode)
-	elif isinstance(event, CIStatusEvent):
-		from .ci_status import render_ci_status_card
-		return render_ci_status_card(event, avatars, tail_rng=tail_rng, lang=lang, min_size_mode=min_size_mode)
-	raise ValueError(f"Unknown event type: {type(event)}")
+	"""Render any registered event as a PNG image card. Returns PNG bytes."""
+	return EVENTS.render(
+		event,
+		avatars,
+		tail_rng=tail_rng,
+		lang=lang,
+		show_diff=show_diff,
+		diff_file_index=diff_file_index,
+		min_size_mode=min_size_mode,
+	)
+
+
+__all__ = [
+	"CardContext",
+	"CardRenderer",
+	"CIStatusCardRenderer",
+	"CommentCardRenderer",
+	"CommitCardRenderer",
+	"MultiCommitCardRenderer",
+	"NoticeCardRenderer",
+	"PullRequestCardRenderer",
+	"ReleaseCardRenderer",
+	"SingleCommitCardRenderer",
+	"register_builtin_renderers",
+	"render_event",
+]

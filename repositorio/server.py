@@ -59,12 +59,13 @@ def create_webhook_app(
 	db: Database,
 	dispatcher: NotificationDispatcher,
 	preview_store: PreviewStore | None = None,
+	dedup: DeliveryDeduplicator | None = None,
 ) -> web.Application:
 	"""Create the aiohttp webhook server routing every registered PlatformAdapter."""
 	app = web.Application()
 	app[_DB_KEY] = db
 	app[_DISPATCHER_KEY] = dispatcher
-	app[_DEDUP_KEY] = DeliveryDeduplicator()
+	app[_DEDUP_KEY] = dedup or DeliveryDeduplicator()
 	app[_PREVIEW_KEY] = preview_store or PreviewStore()
 	app.on_cleanup.append(_cleanup_dispatcher)
 

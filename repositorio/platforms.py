@@ -5,9 +5,10 @@ import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from html import escape
+from typing import Any
 
 from .consts import GITHUB_WEBHOOK_SECRET, GITLAB_URL, GITLAB_WEBHOOK_SECRET
-from .events import PushEvent, RepositoryEvent
+from .events import BaseEvent, PushEvent, RepositoryEvent
 from .github import create_github_client
 from .github.enrich import (
 	enrich_github_event,
@@ -42,9 +43,12 @@ from .gitlab.hooks import (
 )
 
 
+DEFAULT_GIT_EVENTS: tuple[str, ...] = ("push", "pull_request", "comment", "release", "ci_status")
+
+
 @dataclass(frozen=True, slots=True)
 class PlatformAdapter:
-	"""Encapsulates webhook ingestion, parsing, enrichment, branch/user lookup, and hook lifecycle."""
+	"""Encapsulates webhook ingestion, parsing, enrichment, API lookup, and UI capabilities."""
 
 	name: str
 	display_name: str
@@ -54,8 +58,8 @@ class PlatformAdapter:
 	default_secret: str
 	extract_repo_name: Callable[[dict], str]
 	verify_request: Callable[[Mapping[str, str], bytes, str], bool]
-	parse_event: Callable[[str, dict], RepositoryEvent | None]
-	enrich_event: Callable[[RepositoryEvent, dict], Awaitable[None]]
+	parse_event: Callable[[str, dict], BaseEvent | None]
+	enrich_event: Callable[[BaseEvent, dict], Awaitable[None]]
 	fetch_mergeable: Callable[[str, int], Awaitable[bool | None]]
 	fetch_branches: Callable[[str], Awaitable[list[str]]]
 	fetch_users: Callable[[str], Awaitable[list[str]]]
@@ -64,6 +68,18 @@ class PlatformAdapter:
 	get_last_error: Callable[[], str]
 	create_webhook_sync: Callable[[str, str, str], str]
 	delete_webhook_sync: Callable[[str, str], None]
+	icon: str = "🔌"
+	supported_events: tuple[str, ...] = DEFAULT_GIT_EVENTS
+	event_label_fn: Callable[[str, Any], str] | None = None
+	web_url_fn: Callable[[str], str] | None = None
+	manual_hook_fn: Callable[[str, str, str, Any], str] | None = None
+	build_dry_run_fn: Callable[[str, Any], BaseEvent] | None = None
+	supports_branch_filter: bool = True
+	supports_user_filter: bool = True
+	supports_path_filter: bool = True
+	supports_diff: bool = True
+	supports_remote_repos: bool = True
+	supports_manual_add: bool = True
 
 	async def create_webhook(self, full_name: str, webhook_url: str, secret: str) -> str:
 		return await asyncio.to_thread(self.create_webhook_sync, full_name, webhook_url, secret)
@@ -118,6 +134,7 @@ PLATFORMS: dict[str, PlatformAdapter] = {
 		get_last_error=get_last_github_error,
 		create_webhook_sync=_create_gh_hook,
 		delete_webhook_sync=_delete_gh_hook,
+		icon="🐙",
 	),
 	"gitlab": PlatformAdapter(
 		name="gitlab",
@@ -140,8 +157,20 @@ PLATFORMS: dict[str, PlatformAdapter] = {
 		get_last_error=get_last_gitlab_error,
 		create_webhook_sync=_create_gl_hook,
 		delete_webhook_sync=_delete_gl_hook,
+		icon="🦊",
 	),
 }
+
+
+def register_platform(adapter: PlatformAdapter, *, override: bool = False) -> PlatformAdapter:
+	"""Register a source platform adapter in the global `PLATFORMS` registry."""
+	key = adapter.name.strip().lower()
+	if key in PLATFORMS and not override:
+		if PLATFORMS[key] is adapter:
+			return adapter
+		raise ValueError(f"Platform {key!r} is already registered")
+	PLATFORMS[key] = adapter
+	return adapter
 
 
 def get_platform(name: str) -> PlatformAdapter | None:
@@ -149,14 +178,38 @@ def get_platform(name: str) -> PlatformAdapter | None:
 	return PLATFORMS.get(name.lower())
 
 
+def get_platform_events(platform: str | None) -> tuple[str, ...]:
+	"""Return supported subscription event keys for *platform* (defaults to Git events)."""
+	if platform:
+		adapter = get_platform(platform)
+		if adapter is not None and adapter.supported_events:
+			return adapter.supported_events
+	return DEFAULT_GIT_EVENTS
+
+
+def get_event_label(platform: str | None, event_name: str, tr: Any) -> str:
+	"""Return UI button label for *event_name* under *platform*."""
+	if platform:
+		adapter = get_platform(platform)
+		if adapter is not None and adapter.event_label_fn is not None:
+			return str(adapter.event_label_fn(event_name, tr))
+	return event_name
+
+
 def repo_web_url(platform: str, full_name: str) -> str:
-	"""Return clickable web URL for a repository, wildcard (`owner/*`), or author/org."""
+	"""Return clickable web URL for a repository, wildcard (`owner/*`), or source."""
 	cleaned = (full_name or "").strip("/")
 	if not cleaned:
 		return ""
+	plat = (platform or "").lower()
+	adapter = get_platform(plat)
+	if adapter is not None and adapter.web_url_fn is not None:
+		return str(adapter.web_url_fn(cleaned) or "")
+	if plat not in ("github", "gitlab"):
+		return ""
 	if cleaned.endswith("/*"):
 		cleaned = cleaned[:-2].strip("/")
-	base = GITLAB_URL.rstrip("/") if (platform or "").lower() == "gitlab" else "https://github.com"
+	base = GITLAB_URL.rstrip("/") if plat == "gitlab" else "https://github.com"
 	return f"{base}/{cleaned}"
 
 

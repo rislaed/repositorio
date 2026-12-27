@@ -27,7 +27,7 @@ from ..filters import (
 	validate_filter_rule,
 )
 from ..i18n import Translator, available_locales, get_translator, get_user_translator
-from ..platforms import format_repo_link, get_platform
+from ..platforms import format_repo_link, get_event_label, get_platform, get_platform_events
 from ..transports import (
 	DELIVERY_MODES,
 	SILENT_MODES,
@@ -340,11 +340,24 @@ def _parse_event_set(events_raw: str) -> set[str] | None:
 	return None
 
 
-def compute_toggled_events(current_events: str, toggled: str) -> tuple[str | None, str]:
+def _batch_valid_events(pairs: list[tuple[Repository, Subscription]]) -> tuple[str, ...]:
+	seen: list[str] = []
+	for repo, _ in pairs:
+		for ev in get_platform_events(repo.platform):
+			if ev not in seen:
+				seen.append(ev)
+	return tuple(seen) if seen else VALID_EVENTS
+
+
+def compute_toggled_events(
+	current_events: str,
+	toggled: str,
+	valid_events: tuple[str, ...] = VALID_EVENTS,
+) -> tuple[str | None, str]:
 	"""Compute updated event filter string when toggling an event button in single UI."""
 	if toggled == "all":
 		return "all", ""
-	if toggled not in VALID_EVENTS:
+	if toggled not in valid_events:
 		return None, "invalid"
 
 	active = _parse_event_set(current_events)
@@ -352,24 +365,25 @@ def compute_toggled_events(current_events: str, toggled: str) -> tuple[str | Non
 		return json.dumps([toggled]), ""
 
 	if toggled in active:
-		remaining = [ev for ev in VALID_EVENTS if ev in active and ev != toggled]
+		remaining = [ev for ev in valid_events if ev in active and ev != toggled]
 		if not remaining:
 			return None, "empty"
 		return json.dumps(remaining), ""
 
-	updated = [ev for ev in VALID_EVENTS if ev in active or ev == toggled]
+	updated = [ev for ev in valid_events if ev in active or ev == toggled]
 	return json.dumps(updated), ""
 
 
 def compute_batch_event_updates(
 	subs: list[Subscription],
 	toggled: str,
+	valid_events: tuple[str, ...] = VALID_EVENTS,
 ) -> tuple[list[tuple[int, str]] | None, str]:
 	"""Compute `(sub_id, new_events)` pairs for toggling *toggled* across multiple bindings."""
 	if toggled == "all":
 		updates = [(sub.id, "all") for sub in subs if sub.events != "all"]
 		return updates, ""
-	if toggled not in VALID_EVENTS:
+	if toggled not in valid_events:
 		return None, "invalid"
 
 	def _has_event(sub: Subscription) -> bool:
@@ -384,9 +398,9 @@ def compute_batch_event_updates(
 		for sub in subs:
 			active = _parse_event_set(sub.events)
 			if active is None:
-				remaining = [ev for ev in VALID_EVENTS if ev != toggled]
+				remaining = [ev for ev in valid_events if ev != toggled]
 			else:
-				remaining = [ev for ev in VALID_EVENTS if ev in active and ev != toggled]
+				remaining = [ev for ev in valid_events if ev in active and ev != toggled]
 			if remaining:
 				would_empty_all = False
 				new_val = json.dumps(remaining)
@@ -400,7 +414,7 @@ def compute_batch_event_updates(
 		active = _parse_event_set(sub.events)
 		if active is None or toggled in active:
 			continue
-		updated = [ev for ev in VALID_EVENTS if ev in active or ev == toggled]
+		updated = [ev for ev in valid_events if ev in active or ev == toggled]
 		updates.append((sub.id, json.dumps(updated)))
 	return updates, ""
 
@@ -478,61 +492,80 @@ def build_binding_detail_view(
 		f"#{sub.thread_title or sub.thread_id}" if sub.thread_id > 0 else tr.t("bot.cfg_topic_none")
 	)
 
-	text = tr.t(
-		"bot.cfg_sub_detail",
-		id=sub.id,
-		repo=format_repo_link(repo.platform, repo.full_name),
-		target=escape(masked),
-		transport=sub.transport,
-		topic=escape(topic_label),
-		events=escape(ev_summary),
-		branch=escape(branch_summary),
-		users=escape(user_summary),
-		paths=escape(path_summary),
-	)
+	adapter = get_platform(repo.platform)
+	show_br = adapter.supports_branch_filter if adapter else True
+	show_us = adapter.supports_user_filter if adapter else True
+	show_pt = adapter.supports_path_filter if adapter else True
+
+	if show_br and show_us and show_pt:
+		text = tr.t(
+			"bot.cfg_sub_detail",
+			id=sub.id,
+			repo=format_repo_link(repo.platform, repo.full_name),
+			target=escape(masked),
+			transport=sub.transport,
+			topic=escape(topic_label),
+			events=escape(ev_summary),
+			branch=escape(branch_summary),
+			users=escape(user_summary),
+			paths=escape(path_summary),
+		)
+	else:
+		base_lines = [
+			f"<b>#{sub.id}</b>, {format_repo_link(repo.platform, repo.full_name)}",
+			f"Target: {escape(masked)} (<code>{sub.transport}</code>, <code>{escape(topic_label)}</code>)",
+			f"Events: <code>{escape(ev_summary)}</code>",
+		]
+		if show_br:
+			base_lines.append(f"Branches: <code>{escape(branch_summary)}</code>")
+		if show_us:
+			base_lines.append(f"Users: <code>{escape(user_summary)}</code>")
+		if show_pt:
+			base_lines.append(f"Paths: <code>{escape(path_summary)}</code>")
+		text = "\n".join(base_lines)
 
 	br_badge = f" ({len(branch_rules)})" if branch_rules else ""
 	ur_badge = f" ({len(user_rules)})" if user_rules else ""
 	pt_badge = f" ({len(path_rules)})" if path_rules else ""
 
-	rows: list[list[InlineKeyboardButton]] = [
-		[
-			InlineKeyboardButton(text=tr.t("bot.cfg_btn_events"), callback_data=f"{prefix}:evs:{sub.id}"),
+	action_btns: list[InlineKeyboardButton] = [
+		InlineKeyboardButton(text=tr.t("bot.cfg_btn_events"), callback_data=f"{prefix}:evs:{sub.id}"),
+	]
+	if show_br:
+		action_btns.append(
 			InlineKeyboardButton(
 				text=tr.t("bot.cfg_btn_branches", badge=br_badge),
 				callback_data=f"{prefix}:brs:{sub.id}:0",
-			),
-		],
-		[
+			)
+		)
+	if show_us:
+		action_btns.append(
 			InlineKeyboardButton(
 				text=tr.t("bot.cfg_btn_users", badge=ur_badge),
 				callback_data=f"{prefix}:usrs:{sub.id}:0",
-			),
+			)
+		)
+	if show_pt:
+		action_btns.append(
 			InlineKeyboardButton(
 				text=tr.t("bot.cfg_btn_paths", badge=pt_badge),
 				callback_data=f"{prefix}:pts:{sub.id}:0",
-			),
-		],
-	]
-
+			)
+		)
 	if sub.transport == "telegram":
-		rows.append([
+		action_btns.append(
 			InlineKeyboardButton(
 				text=tr.t("bot.cfg_btn_topic", topic=topic_label),
 				callback_data=f"{prefix}:thr:{sub.id}",
-			),
-			InlineKeyboardButton(
-				text=tr.t("bot.cfg_btn_configure"),
-				callback_data=f"{prefix}:opts:{sub.id}",
-			),
-		])
-	else:
-		rows.append([
-			InlineKeyboardButton(
-				text=tr.t("bot.cfg_btn_configure"),
-				callback_data=f"{prefix}:opts:{sub.id}",
-			),
-		])
+			)
+		)
+	action_btns.append(
+		InlineKeyboardButton(
+			text=tr.t("bot.cfg_btn_configure"),
+			callback_data=f"{prefix}:opts:{sub.id}",
+		)
+	)
+	rows: list[list[InlineKeyboardButton]] = [action_btns[i : i + 2] for i in range(0, len(action_btns), 2)]
 
 	resolved_back = back_cb or (f"{prefix}:repo:{repo.id}" if prefix == "cfg" else f"{prefix}:home")
 	row_footer: list[InlineKeyboardButton] = []
@@ -555,31 +588,33 @@ def build_binding_events_view(
 	*,
 	prefix: str = "cfg",
 ) -> tuple[str, InlineKeyboardMarkup]:
-	"""Render the Events toggle submenu for a single binding."""
+	"""Render the Events toggle submenu for a single binding using platform event specs."""
+	valid_events = get_platform_events(repo.platform)
 	active = _parse_event_set(sub.events)
 	is_all = active is None
 	text = tr.t("bot.cfg_events_title", id=sub.id, repo=format_repo_link(repo.platform, repo.full_name))
-	row1 = [
-		InlineKeyboardButton(text=("✅ " if is_all else "") + "all", callback_data=f"{prefix}:ev:{sub.id}:all"),
-	] + [
-		InlineKeyboardButton(
-			text=("✅ " if (active is not None and ev in active) else "") + ev,
-			callback_data=f"{prefix}:ev:{sub.id}:{ev}",
+	ev_buttons = [
+		(
+			ev,
+			get_event_label(repo.platform, ev, tr),
+			InlineKeyboardButton(
+				text=("✅ " if (active is not None and ev in active) else "") + get_event_label(repo.platform, ev, tr),
+				callback_data=f"{prefix}:ev:{sub.id}:{ev}",
+			),
 		)
-		for ev in VALID_EVENTS[:2]
+		for ev in valid_events
 	]
-	row2 = [
-		InlineKeyboardButton(
-			text=("✅ " if (active is not None and ev in active) else "") + ev,
-			callback_data=f"{prefix}:ev:{sub.id}:{ev}",
-		)
-		for ev in VALID_EVENTS[2:]
-	]
-	rows = [
-		row1,
-		row2,
-		[InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data=f"{prefix}:sub:{sub.id}")],
-	]
+	all_btn = InlineKeyboardButton(text=("✅ " if is_all else "") + "all", callback_data=f"{prefix}:ev:{sub.id}:all")
+	rows: list[list[InlineKeyboardButton]]
+	if any(len(lbl) > 14 for _, lbl, _ in ev_buttons):
+		rows = [[all_btn]] + [[btn] for _, _, btn in ev_buttons]
+	elif len(ev_buttons) <= 5:
+		rows = [[all_btn] + [btn for _, _, btn in ev_buttons[:2]]]
+		if ev_buttons[2:]:
+			rows.append([btn for _, _, btn in ev_buttons[2:]])
+	else:
+		rows = [[all_btn]] + [[btn for _, _, btn in ev_buttons[i : i + 2]] for i in range(0, len(ev_buttons), 2)]
+	rows.append([InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data=f"{prefix}:sub:{sub.id}")])
 	return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -592,6 +627,8 @@ def build_binding_options_view(
 ) -> tuple[str, InlineKeyboardMarkup]:
 	"""Render secondary delivery/card/language settings strictly 2 per row without status spam."""
 	text = tr.t("bot.cfg_opts_title", id=sub.id, repo=format_repo_link(repo.platform, repo.full_name))
+	adapter = get_platform(repo.platform)
+	show_diff = adapter.supports_diff if adapter else True
 	mode = sub.delivery_mode or ("link_preview" if sub.link_preview else "photo")
 	mode_label = tr.t(f"bot.cfg_mode_{mode}") if sub.transport == "telegram" else tr.t("bot.cfg_mode_photo")
 	size_mode = sub.card_size or DEFAULT_CARD_SIZE_MODE
@@ -603,18 +640,20 @@ def build_binding_options_view(
 
 	rows: list[list[InlineKeyboardButton]] = []
 	if sub.transport == "telegram":
-		rows.append([
+		opt_btns = [
 			InlineKeyboardButton(text=tr.t("bot.cfg_btn_format", mode=mode_label), callback_data=f"{prefix}:fmt:{sub.id}"),
 			InlineKeyboardButton(text=tr.t("bot.cfg_btn_card_size", mode=size_label), callback_data=f"{prefix}:csz:{sub.id}"),
-		])
-		rows.append([
-			InlineKeyboardButton(text=tr.t("bot.cfg_btn_diff_toggle", state=diff_state), callback_data=f"{prefix}:diff:{sub.id}"),
+		]
+		if show_diff:
+			opt_btns.append(
+				InlineKeyboardButton(text=tr.t("bot.cfg_btn_diff_toggle", state=diff_state), callback_data=f"{prefix}:diff:{sub.id}")
+			)
+		opt_btns.extend([
 			InlineKeyboardButton(text=tr.t("bot.cfg_btn_buttons_toggle", state=btn_state), callback_data=f"{prefix}:btns:{sub.id}"),
-		])
-		rows.append([
 			InlineKeyboardButton(text=tr.t("bot.cfg_btn_silent", mode=silent_label), callback_data=f"{prefix}:sil:{sub.id}"),
 			InlineKeyboardButton(text=tr.t("bot.cfg_btn_lang", lang=lang_label), callback_data=f"{prefix}:lng:{sub.id}"),
 		])
+		rows = [opt_btns[i : i + 2] for i in range(0, len(opt_btns), 2)]
 	else:
 		rows.append([
 			InlineKeyboardButton(text=tr.t("bot.cfg_btn_card_size", mode=size_label), callback_data=f"{prefix}:csz:{sub.id}"),
@@ -705,25 +744,29 @@ def build_batch_events_view(
 ) -> tuple[str, InlineKeyboardMarkup]:
 	"""Render the Events toggle submenu for a multi-binding batch session."""
 	subs = [sub for _, sub in pairs]
+	valid_events = _batch_valid_events(pairs)
 	items_plural = tr.plural("binding", len(pairs))
 	text = tr.t("bot.batch_events_title", items=items_plural)
 
 	all_count = sum(1 for sub in subs if sub.events == "all")
 	all_badge = "✅ " if all_count == len(subs) else ("◐ " if all_count > 0 else "")
-	row1 = [InlineKeyboardButton(text=f"{all_badge}all", callback_data=f"{prefix}:m:ev:all")]
+	all_btn = InlineKeyboardButton(text=f"{all_badge}all", callback_data=f"{prefix}:m:ev:all")
+	single_plat = pairs[0][0].platform if pairs and len({r.platform for r, _ in pairs}) == 1 else None
 
 	def _ev_btn(ev: str) -> InlineKeyboardButton:
 		cnt = sum(1 for sub in subs if (s := _parse_event_set(sub.events)) is None or ev in s)
 		badge = "✅ " if cnt == len(subs) else ("◐ " if cnt > 0 else "")
-		return InlineKeyboardButton(text=f"{badge}{ev}", callback_data=f"{prefix}:m:ev:{ev}")
+		lbl = get_event_label(single_plat, ev, tr)
+		return InlineKeyboardButton(text=f"{badge}{lbl}", callback_data=f"{prefix}:m:ev:{ev}")
 
-	row1.extend(_ev_btn(ev) for ev in VALID_EVENTS[:2])
-	row2 = [_ev_btn(ev) for ev in VALID_EVENTS[2:]]
-	rows = [
-		row1,
-		row2,
-		[InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data=f"{prefix}:m:open")],
-	]
+	ev_btns = [_ev_btn(ev) for ev in valid_events]
+	if len(ev_btns) <= 5 and all(len(b.text) <= 18 for b in ev_btns):
+		rows = [[all_btn] + ev_btns[:2]]
+		if ev_btns[2:]:
+			rows.append(ev_btns[2:])
+	else:
+		rows = [[all_btn]] + [ev_btns[i : i + 2] for i in range(0, len(ev_btns), 2)]
+	rows.append([InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data=f"{prefix}:m:open")])
 	return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -1103,7 +1146,7 @@ async def handle_filter_callback(
 			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
 			return True
 		repo, sub = pair
-		new_events, err = compute_toggled_events(sub.events, parts[3])
+		new_events, err = compute_toggled_events(sub.events, parts[3], valid_events=get_platform_events(repo.platform))
 		if err == "empty":
 			await safe_answer_callback(callback, tr.t("bot.cfg_ev_empty"), show_alert=True)
 			return True
@@ -1479,7 +1522,7 @@ async def _handle_batch_callback(
 
 	if action == "ev" and len(parts) >= 4:
 		subs = [sub for _, sub in pairs]
-		updates, err = compute_batch_event_updates(subs, parts[3])
+		updates, err = compute_batch_event_updates(subs, parts[3], valid_events=_batch_valid_events(pairs))
 		if err == "empty":
 			await safe_answer_callback(callback, tr.t("bot.cfg_ev_empty"), show_alert=True)
 			return True

@@ -11,7 +11,8 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 from ..database import Database, Repository, Subscription
 from ..filters import split_rule_tokens
 from ..i18n import Translator, available_locales, get_translator, get_user_translator, is_valid_language
-from ..transports import VALID_EVENTS, mask_subscription_target
+from ..platforms import get_platform_events
+from ..transports import mask_subscription_target
 from ..utils.restrictions import OwnerOnly
 from .filters_ui import format_events_summary, format_rules_summary, validate_and_serialize_cli_rules
 
@@ -240,13 +241,14 @@ async def cmd_events(message: Message):
 		events_str = "all"
 	else:
 		selected = []
-		valid_set = set(VALID_EVENTS)
+		plat_events = get_platform_events(repo.platform)
+		valid_set = set(plat_events)
 		for token in rest:
 			ev = token.lower()
 			if ev in valid_set and ev not in selected:
 				selected.append(ev)
 		if not selected:
-			await message.answer(tr.t("bot.events_invalid", valid=", ".join(VALID_EVENTS)))
+			await message.answer(tr.t("bot.events_invalid", valid=", ".join(plat_events)))
 			return
 		events_str = json.dumps(selected)
 

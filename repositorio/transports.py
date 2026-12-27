@@ -3,7 +3,7 @@
 from __future__ import annotations
 import asyncio
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from html import escape
 import inspect
@@ -46,10 +46,12 @@ from .consts import (
 )
 from .database import Database, Subscription
 from .events import (
+	BaseEvent,
 	CIStatusEvent,
 	CommentEvent,
 	CommitInfo,
 	FileDiff,
+	NoticeEvent,
 	PullRequestEvent,
 	PushEvent,
 	ReleaseEvent,
@@ -58,6 +60,7 @@ from .events import (
 	push_event_from_dict,
 	push_event_to_dict,
 )
+from .registry import EVENTS, EventSpec
 from .i18n import Translator, get_translator, resolve_telegram_language
 from .utils.text import strip_telegram_html
 from .filters import evaluate_filter_rules, evaluate_path_filters, parse_filter_rules
@@ -145,8 +148,27 @@ def mask_subscription_target(
 	return f"Telegram, {base}{topic_suffix}"
 
 
-def get_event_paths(event: RepositoryEvent) -> list[str]:
+def event_source_name(event: BaseEvent) -> str:
+	"""Return platform/source key for avatar lookup and logging."""
+	spec = EVENTS.get(event)
+	if spec is not None and spec.get_source is not None:
+		return str(spec.get_source(event) or "")
+	return str(getattr(event, "platform", "") or getattr(event, "source", "") or "generic")
+
+
+def event_scope_label(event: BaseEvent) -> str:
+	"""Return human-readable scope identifier (repository, source, or event type)."""
+	spec = EVENTS.get(event)
+	if spec is not None and spec.get_scope is not None:
+		return str(spec.get_scope(event) or "")
+	return str(getattr(event, "repository", "") or getattr(event, "source", "") or get_event_type_name(event))
+
+
+def get_event_paths(event: BaseEvent) -> list[str]:
 	"""Collect changed file paths touched by an event (for path filtering)."""
+	spec = EVENTS.get(event)
+	if spec is not None and spec.get_paths is not None:
+		return list(spec.get_paths(event))
 	if not isinstance(event, PushEvent):
 		return []
 	seen: list[str] = []
@@ -159,8 +181,11 @@ def get_event_paths(event: RepositoryEvent) -> list[str]:
 	return seen
 
 
-def get_event_branch(event: RepositoryEvent) -> str:
+def get_event_branch(event: BaseEvent) -> str:
 	"""Extract branch or tag from an event for subscription filtering."""
+	spec = EVENTS.get(event)
+	if spec is not None and spec.get_branch is not None:
+		return str(spec.get_branch(event) or "")
 	if isinstance(event, PushEvent):
 		return event.branch
 	if isinstance(event, PullRequestEvent):
@@ -174,8 +199,11 @@ def get_event_branch(event: RepositoryEvent) -> str:
 	return ""
 
 
-def get_event_actor(event: RepositoryEvent) -> str:
+def get_event_actor(event: BaseEvent) -> str:
 	"""Extract the primary actor username responsible for triggering an event."""
+	spec = EVENTS.get(event)
+	if spec is not None and spec.get_actor is not None:
+		return str(spec.get_actor(event) or "")
 	if isinstance(event, PushEvent):
 		if event.sender.username:
 			return event.sender.username
@@ -186,21 +214,19 @@ def get_event_actor(event: RepositoryEvent) -> str:
 		return event.author.username
 	if isinstance(event, (CommentEvent, ReleaseEvent)):
 		return event.author.username
+	if isinstance(event, NoticeEvent) and event.author is not None:
+		return event.author.username
 	return ""
 
 
-def get_event_type_name(event: RepositoryEvent) -> str:
+def get_event_type_name(event: BaseEvent) -> str:
 	"""Map an event instance to its subscription filter key."""
-	if isinstance(event, PushEvent):
-		return "push"
-	if isinstance(event, PullRequestEvent):
-		return "pull_request"
-	if isinstance(event, CommentEvent):
-		return "comment"
-	if isinstance(event, ReleaseEvent):
-		return "release"
-	if isinstance(event, CIStatusEvent):
-		return "ci_status"
+	etype = getattr(event, "event_type", None)
+	if isinstance(etype, str) and etype and etype != "unknown":
+		return etype
+	spec = EVENTS.get(event)
+	if spec is not None:
+		return spec.event_type
 	return "unknown"
 
 
@@ -232,8 +258,11 @@ def subscription_matches(
 	return True
 
 
-def collect_avatar_info(event: RepositoryEvent) -> dict[str, tuple[str, str]]:
+def collect_avatar_info(event: BaseEvent) -> dict[str, tuple[str, str]]:
 	"""Collect username -> (avatar_url, fallback_avatar_url) mapping from event users."""
+	spec = EVENTS.get(event)
+	if spec is not None and spec.collect_avatars is not None:
+		return dict(spec.collect_avatars(event))
 	users: dict[str, tuple[str, str]] = {}
 
 	def _record(user: UserInfo) -> None:
@@ -253,6 +282,8 @@ def collect_avatar_info(event: RepositoryEvent) -> dict[str, tuple[str, str]]:
 		if event.reply_to_author:
 			_record(event.reply_to_author)
 	elif isinstance(event, ReleaseEvent):
+		_record(event.author)
+	elif isinstance(event, NoticeEvent) and event.author is not None:
 		_record(event.author)
 	return users
 
@@ -295,10 +326,16 @@ def _pr_button_label(is_gl: bool, number: int | str, tr: Translator) -> str:
 	return tr.t("cards.actions.mr" if is_gl else "cards.actions.pr", number=number)
 
 
-def build_event_url(event: RepositoryEvent) -> str:
+def build_event_url(event: BaseEvent) -> str:
 	"""Return the primary browser URL for an event."""
-	if event.url:
-		return event.url
+	spec = EVENTS.get(event)
+	if spec is not None and spec.get_url is not None:
+		return str(spec.get_url(event) or "")
+	url = str(getattr(event, "url", "") or "")
+	if url:
+		return url
+	if not hasattr(event, "repository") or not hasattr(event, "platform"):
+		return ""
 	base = _repo_base_url(event)
 	if not base:
 		return ""
@@ -337,7 +374,7 @@ def build_event_url(event: RepositoryEvent) -> str:
 
 
 def build_event_keyboard(
-	event: RepositoryEvent,
+	event: BaseEvent,
 	tr: Translator,
 	diff_expanded: bool = False,
 	*,
@@ -352,6 +389,31 @@ def build_event_keyboard(
 	"""Build compact inline keyboard for Telegram cards (single diff row in link_preview mode)."""
 	if not show_buttons:
 		return None
+	spec = EVENTS.get(event)
+	if spec is not None and spec.build_keyboard is not None:
+		return spec.build_keyboard(
+			event,
+			tr,
+			diff_expanded=diff_expanded,
+			omit_primary_url=omit_primary_url,
+			link_preview=link_preview,
+			show_diff=show_diff,
+			show_buttons=show_buttons,
+			diff_page=diff_page,
+			diff_total=diff_total,
+			diff_pinned=diff_pinned,
+		)
+	if isinstance(event, NoticeEvent):
+		if not event.buttons:
+			return None
+		row_btns: list[InlineKeyboardButton] = []
+		seen_notice_urls: set[str] = set()
+		for label, href in event.buttons:
+			if not label or not href or href in seen_notice_urls:
+				continue
+			seen_notice_urls.add(href)
+			row_btns.append(InlineKeyboardButton(text=label, url=href))
+		return InlineKeyboardMarkup(inline_keyboard=[row_btns]) if row_btns else None
 	if link_preview:
 		has_diff = (
 			isinstance(event, PushEvent)
@@ -376,6 +438,8 @@ def build_event_keyboard(
 		row.append(InlineKeyboardButton(text=tr.t(pin_key), callback_data=DIFF_PIN_CALLBACK_DATA))
 		return InlineKeyboardMarkup(inline_keyboard=[row])
 
+	if not hasattr(event, "repository") or not hasattr(event, "platform"):
+		return None
 	base = _repo_base_url(event)
 	primary_url = build_event_url(event)
 	if not base and not primary_url:
@@ -766,8 +830,18 @@ def _truncate_og(text: str, limit: int = 76) -> str:
 	return f"{cut}..."
 
 
-def build_event_og_metadata(event: RepositoryEvent, tr: Translator) -> tuple[str, str]:
+def build_event_og_metadata(event: BaseEvent, tr: Translator) -> tuple[str, str]:
 	"""Return concise ``(site_name, title)`` OpenGraph metadata for ``link_preview``."""
+	spec = EVENTS.get(event)
+	if spec is not None and spec.build_og_metadata is not None:
+		return spec.build_og_metadata(event, tr)
+	if isinstance(event, NoticeEvent):
+		site = event.site_name or event.source
+		title = _truncate_og(event.og_title or event.title or site, 76)
+		return site, title
+	if not hasattr(event, "repository"):
+		site = event_source_name(event)
+		return site, _truncate_og(str(getattr(event, "title", "") or site), 76)
 	site = event.repository
 	if isinstance(event, PushEvent):
 		if len(event.commits) == 1:
@@ -829,10 +903,13 @@ def png_to_webp_sticker(image_bytes: bytes) -> bytes:
 	return out.getvalue()
 
 
-def resolve_event_mentions(event: RepositoryEvent, user_map: dict[str, str]) -> list[str]:
+def resolve_event_mentions(event: BaseEvent, user_map: dict[str, str]) -> list[str]:
 	"""Map requested reviewers, `@mentions` in comments, and CI breakers via `git_login -> @tg`."""
 	if not user_map:
 		return []
+	spec = EVENTS.get(event)
+	if spec is not None and spec.resolve_mentions is not None:
+		return list(spec.resolve_mentions(event, user_map))
 	candidates: list[str] = []
 	self_login = ""
 	if isinstance(event, PullRequestEvent):
@@ -860,7 +937,7 @@ def resolve_event_mentions(event: RepositoryEvent, user_map: dict[str, str]) -> 
 	return pings
 
 
-def resolve_disable_notification(silent_mode: str, event: RepositoryEvent, *, has_mentions: bool = False) -> bool:
+def resolve_disable_notification(silent_mode: str, event: BaseEvent, *, has_mentions: bool = False) -> bool:
 	"""Decide whether Telegram `disable_notification` should silence this delivery."""
 	if silent_mode == "always":
 		return True
@@ -868,6 +945,11 @@ def resolve_disable_notification(silent_mode: str, event: RepositoryEvent, *, ha
 		return False
 	if has_mentions:
 		return False
+	spec = EVENTS.get(event)
+	if spec is not None and spec.is_silent is not None:
+		return bool(spec.is_silent(silent_mode, event, has_mentions))
+	if isinstance(event, NoticeEvent):
+		return bool(event.silent)
 	main_branches = ("main", "master", "prod", "production")
 	if isinstance(event, ReleaseEvent):
 		return bool(event.prerelease)
@@ -887,8 +969,16 @@ def _plain_link(label: str, href: str) -> str:
 	return f'<a href="{escape(href)}">{esc}</a>' if href else esc
 
 
-def _build_link_preview_summary(event: RepositoryEvent, tr: Translator | None = None) -> str:
+def _build_link_preview_summary(event: BaseEvent, tr: Translator | None = None) -> str:
 	"""Format repo, branch, and comparison links for the mandatory `link_preview` message text line."""
+	spec = EVENTS.get(event)
+	if spec is not None and spec.build_link_preview_summary is not None:
+		return str(spec.build_link_preview_summary(event, tr) or "")
+	if isinstance(event, NoticeEvent):
+		label = event.site_name or event.source
+		return _plain_link(label, event.url) if event.url else escape(label)
+	if not hasattr(event, "repository") or not hasattr(event, "platform"):
+		return ""
 	base = _repo_base_url(event)
 	if not base:
 		return ""
@@ -969,7 +1059,7 @@ def _build_link_preview_summary(event: RepositoryEvent, tr: Translator | None = 
 def build_link_preview_message(
 	preview_url: str,
 	*,
-	event: RepositoryEvent | None = None,
+	event: BaseEvent | None = None,
 	tr: Translator | None = None,
 	mentions: list[str] | tuple[str, ...] = (),
 ) -> tuple[str, LinkPreviewOptions]:
@@ -994,12 +1084,39 @@ def _link_or_code(text: str, href: str) -> str:
 
 
 def build_event_text_message(
-	event: RepositoryEvent,
+	event: BaseEvent,
 	tr: Translator,
 	*,
 	mentions: list[str] | tuple[str, ...] = (),
 ) -> str:
 	"""Format a clean compact Telegram HTML text notification with clickable code links and no italics."""
+	spec = EVENTS.get(event)
+	if spec is not None and spec.build_text_message is not None:
+		return str(spec.build_text_message(event, tr, mentions=mentions))
+	if isinstance(event, NoticeEvent):
+		lines: list[str] = []
+		head = f"{event.emoji} <b>{escape(event.source)}</b>" if event.emoji else f"<b>{escape(event.source)}</b>"
+		if event.header_tag:
+			head += f", <code>{escape(event.header_tag)}</code>"
+		lines.append(head)
+		title_esc = escape(event.title)
+		lines.append(f'<a href="{escape(event.url)}">{title_esc}</a>' if event.url else title_esc)
+		if event.body:
+			lines.append(escape(_truncate_og(event.body, 320)))
+		for label, value in event.meta_lines:
+			lines.append(f"<b>{escape(label)}:</b> {escape(value)}")
+		if event.note:
+			lines.append(escape(event.note))
+		if mentions:
+			lines.append(f"🔔 {' '.join(escape(m) for m in mentions)}")
+		return "\n".join(lines)
+	if not hasattr(event, "repository") or not hasattr(event, "platform"):
+		fallback_title = str(getattr(event, "title", "") or event_scope_label(event))
+		url = build_event_url(event)
+		lines = [f'<a href="{escape(url)}">{escape(fallback_title)}</a>' if url else escape(fallback_title)]
+		if mentions:
+			lines.append(f"🔔 {' '.join(escape(m) for m in mentions)}")
+		return "\n".join(lines)
 	url = build_event_url(event)
 	base = _repo_base_url(event)
 	is_gl = event.platform == "gitlab"
@@ -2166,8 +2283,11 @@ def build_dry_run_event(
 	platform: str,
 	*,
 	sub: Subscription | None = None,
-) -> RepositoryEvent:
+) -> BaseEvent:
 	"""Construct a synthetic event matching a binding's event/branch type for delivery testing."""
+	adapter = get_platform(platform)
+	if adapter is not None and adapter.build_dry_run_fn is not None:
+		return adapter.build_dry_run_fn(repo_full_name, sub)
 	actor = UserInfo(username="dry-run", display_name="Dry-Run Test", avatar_url="")
 	ev_type = _pick_dry_run_event_type(sub)
 	branch = _pick_dry_run_branch(sub)
@@ -2254,6 +2374,40 @@ def build_dry_run_event(
 	)
 
 
+@dataclass(slots=True)
+class DeliveryTarget:
+	"""Transport-agnostic destination descriptor for unified `NotificationDispatcher.send()` calls."""
+	target: str | int
+	thread_id: int | None = None
+	transport: str = "telegram"
+	lang: str = DEFAULT_LANGUAGE
+	delivery_mode: str = "photo"
+	card_size: str = DEFAULT_CARD_SIZE_MODE
+	show_buttons: bool = True
+	show_diff: bool = False
+	silent_mode: str = "smart"
+	label: str = ""
+
+	def to_subscription(self, sub_id: int = 0) -> Subscription:
+		return Subscription(
+			id=sub_id,
+			repo_id=0,
+			transport=self.transport,
+			target=str(self.target),
+			label=self.label or str(self.target),
+			events="all",
+			branch_filter="*",
+			user_filter="*",
+			delivery_mode=self.delivery_mode,
+			thread_id=int(self.thread_id or 0),
+			show_diff=self.show_diff,
+			show_buttons=self.show_buttons,
+			silent_mode=self.silent_mode,
+			lang=self.lang,
+			card_size=self.card_size,
+		)
+
+
 class NotificationDispatcher:
 	"""Render event cards once and dispatch uniformly across registered transports."""
 
@@ -2271,20 +2425,103 @@ class NotificationDispatcher:
 	def get_transport(self, name: str) -> NotificationTransport | None:
 		return self._transports.get(name)
 
+	async def _fetch_avatars(self, event: BaseEvent) -> dict[str, object]:
+		source = event_source_name(event)
+		avatar_info = collect_avatar_info(event)
+		avatars: dict[str, object] = {}
+		for username, (url, fallback_url) in avatar_info.items():
+			avatars[username] = await self._avatar_cache.get(
+				username, url, platform=source, fallback_url=fallback_url,
+			)
+		return avatars
+
+	async def render_card(
+		self,
+		event: BaseEvent,
+		*,
+		avatars: dict[str, object] | None = None,
+		lang: str = DEFAULT_LANGUAGE,
+		card_size: str = DEFAULT_CARD_SIZE_MODE,
+		show_diff: bool = False,
+		diff_file_index: int = 0,
+		tail_rng: random.Random | None = None,
+	) -> bytes:
+		"""Render any registered event (including extension events) to PNG bytes."""
+		resolved_avatars = avatars if avatars is not None else await self._fetch_avatars(event)
+		return render_event(
+			event,
+			resolved_avatars,
+			tail_rng=tail_rng,
+			lang=lang,
+			show_diff=show_diff,
+			diff_file_index=diff_file_index,
+			min_size_mode=card_size,
+		)
+
+	async def send_detailed(
+		self,
+		event: BaseEvent,
+		targets: DeliveryTarget | Subscription | Iterable[DeliveryTarget | Subscription],
+		*,
+		tail_seed: int | None = None,
+	) -> tuple[list[SentNotification], list[str]]:
+		"""Deliver any registered event directly to one or more `DeliveryTarget`/`Subscription` objects."""
+		raw_targets = (targets,) if isinstance(targets, (DeliveryTarget, Subscription)) else tuple(targets)
+		subs: list[Subscription] = []
+		errors: list[str] = []
+		for idx, item in enumerate(raw_targets, start=1):
+			sub = item.to_subscription(sub_id=idx) if isinstance(item, DeliveryTarget) else item
+			if sub.transport not in self._transports:
+				errors.append(f"#{sub.id} ({sub.transport}): transport unavailable")
+				continue
+			subs.append(sub)
+		if not subs:
+			return [], errors
+
+		avatars = await self._fetch_avatars(event)
+		seed = random.randrange(2**31) if tail_seed is None else tail_seed
+		rendered_cache: dict[tuple[str, str], bytes] = {}
+		receipts: list[SentNotification] = []
+		for sub in subs:
+			receipt, err = await self._deliver_one(sub, event, avatars, seed, rendered_cache)
+			if receipt is not None:
+				receipts.append(receipt)
+			elif err:
+				errors.append(err)
+		return receipts, errors
+
+	async def send(
+		self,
+		event: BaseEvent,
+		targets: DeliveryTarget | Subscription | Iterable[DeliveryTarget | Subscription],
+		*,
+		tail_seed: int | None = None,
+	) -> list[SentNotification]:
+		"""Deliver any registered event through the unified renderer & transport pipeline."""
+		receipts, errors = await self.send_detailed(event, targets, tail_seed=tail_seed)
+		if errors:
+			log.warning(
+				"Sent %s for %s with errors (delivered=%d): %s",
+				get_event_type_name(event), event_scope_label(event), len(receipts), "; ".join(errors),
+			)
+		return receipts
+
 	async def dispatch_detailed(
 		self,
-		event: RepositoryEvent,
+		event: BaseEvent,
 		*,
 		subs_override: list[Subscription] | None = None,
 	) -> tuple[list[SentNotification], int, list[str]]:
 		"""Dispatch an event and return `(receipts, filtered_count, delivery_errors)`."""
+		scope = event_scope_label(event)
+		source = event_source_name(event)
 		subscriptions = (
 			list(subs_override)
 			if subs_override is not None
-			else await self._db.get_subscriptions_for_event(event.platform, event.repository)
+			else await self._db.get_subscriptions_for_event(source, scope)
 		)
 		if not subscriptions:
-			log.info("No subscriptions for %s %s", event.platform, event.repository)
+			log.info("No subscriptions for %s %s", source, scope)
 			return [], 0, []
 
 		if isinstance(event, CommentEvent) and event.context_ref and (not event.context_title or not event.context_branch):
@@ -2319,16 +2556,11 @@ class NotificationDispatcher:
 		if not matched:
 			log.info(
 				"All %d subscription(s) filtered out %s %s (branch=%s, actor=%s)",
-				len(subscriptions), event_type, event.repository, event_branch, event_actor,
+				len(subscriptions), event_type, scope, event_branch, event_actor,
 			)
 			return [], filtered_count, errors
 
-		avatar_info = collect_avatar_info(event)
-		avatars: dict[str, object] = {}
-		for username, (url, fallback_url) in avatar_info.items():
-			avatars[username] = await self._avatar_cache.get(
-				username, url, platform=event.platform, fallback_url=fallback_url,
-			)
+		avatars = await self._fetch_avatars(event)
 
 		tail_seed = random.randrange(2**31)
 		rendered_cache: dict[tuple[str, str], bytes] = {}
@@ -2378,7 +2610,7 @@ class NotificationDispatcher:
 	async def _deliver_one(
 		self,
 		sub: Subscription,
-		event: RepositoryEvent,
+		event: BaseEvent,
 		avatars: dict[str, object],
 		tail_seed: int,
 		rendered_cache: dict[tuple[str, str], bytes],
@@ -2393,7 +2625,7 @@ class NotificationDispatcher:
 					lang=sub_lang, show_diff=False, min_size_mode=sub_size,
 				)
 			except Exception as exc:
-				log.exception("Failed to render event card for %s", event.repository)
+				log.exception("Failed to render event card for %s", event_scope_label(event))
 				return None, f"Render error: {exc}"
 
 		image_bytes = rendered_cache[cache_key]
@@ -2419,19 +2651,20 @@ class NotificationDispatcher:
 			)
 			return None, f"#{sub.id} ({sub.transport}): {exc}"
 
-	async def dispatch(self, event: RepositoryEvent) -> list[SentNotification]:
+	async def dispatch(self, event: BaseEvent) -> list[SentNotification]:
 		"""Filter matching bindings, render card once, send via each binding's transport."""
 		receipts, filtered_count, errors = await self.dispatch_detailed(event)
 		event_type = get_event_type_name(event)
+		scope = event_scope_label(event)
 		if errors:
 			log.warning(
 				"Dispatched %s for %s with errors (delivered=%d, filtered=%d): %s",
-				event_type, event.repository, len(receipts), filtered_count, "; ".join(errors),
+				event_type, scope, len(receipts), filtered_count, "; ".join(errors),
 			)
 		elif receipts or filtered_count:
 			log.info(
 				"Dispatched %s for %s (delivered=%d, filtered=%d)",
-				event_type, event.repository, len(receipts), filtered_count,
+				event_type, scope, len(receipts), filtered_count,
 			)
 		return receipts
 

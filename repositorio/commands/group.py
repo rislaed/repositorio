@@ -13,6 +13,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 from ..database import Database, Repository, Subscription
 from ..filters import split_rule_tokens
 from ..i18n import Translator, get_user_translator
+from ..platforms import get_platform_events
 from ..transports import VALID_EVENTS
 from ..utils.restrictions import GroupOwner
 from .filters_ui import (
@@ -339,13 +340,14 @@ async def cmd_group_events(message: Message):
 		events_str = "all"
 	else:
 		selected = []
-		valid_set = set(VALID_EVENTS)
+		plat_events = get_platform_events(repo.platform)
+		valid_set = set(plat_events)
 		for token in rest:
 			ev = token.lower()
 			if ev in valid_set and ev not in selected:
 				selected.append(ev)
 		if not selected:
-			await message.answer(tr.t("bot.events_invalid", valid=", ".join(VALID_EVENTS)))
+			await message.answer(tr.t("bot.events_invalid", valid=", ".join(plat_events)))
 			return
 		events_str = json.dumps(selected)
 

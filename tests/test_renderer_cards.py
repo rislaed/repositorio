@@ -73,7 +73,7 @@ def test_markdown_layout_preserves_snake_case_and_strips_emphasis_without_italic
 	ctx = cairo.Context(tmp)
 	lines = _layout_markdown_lines(
 		ctx,
-		"**Bold** `snake_case_fn()` *not_italic* ~~old~~ [docs](https://example.com) and my_var_name",
+		"**Bold** `snake_case_fn()` *not_italic* _апдейты_ ~~old~~ [docs](https://example.com) and my_var_name",
 		max_width=450,
 		max_lines=4,
 		font_size=15,
@@ -82,6 +82,8 @@ def test_markdown_layout_preserves_snake_case_and_strips_emphasis_without_italic
 	assert "my_var_name" in flat
 	assert "snake_case_fn()" in flat
 	assert "not_italic" in flat
+	assert "апдейты" in flat
+	assert "_апдейты_" not in flat
 	assert "*" not in flat
 	assert "~~" not in flat
 

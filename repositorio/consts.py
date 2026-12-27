@@ -1,4 +1,4 @@
-from os import getenv
+from os import getenv, pathsep
 from pathlib import Path
 
 DEBUGGING_ENABLED = True
@@ -66,3 +66,39 @@ DIFF_TOGGLE_DURATION_SECONDS = 30.0
 DIFF_STATE_MAX_SIZE = 512
 
 MERGEABILITY_RETRY_DELAYS: tuple[int, ...] = (3, 5, 10, 15, 30)
+
+EXTENSION_MANIFEST_NAME = "repositorio_extension.toml"
+REPO_ROOT = PACKAGE_DIR.parent
+
+
+def _parse_extension_roots(raw: str | None) -> tuple[Path, ...]:
+	if raw is None:
+		return (REPO_ROOT.parent,)
+	stripped = raw.strip()
+	if not stripped:
+		return ()
+	roots: list[Path] = []
+	for item in stripped.split(pathsep):
+		entry = item.strip()
+		if not entry:
+			continue
+		path = Path(entry)
+		if not path.is_absolute():
+			path = (REPO_ROOT / path).resolve()
+		else:
+			path = path.resolve()
+		if path not in roots:
+			roots.append(path)
+	return tuple(roots)
+
+
+EXTENSION_ROOTS: tuple[Path, ...] = _parse_extension_roots(getenv("REPOSITORIO_EXTENSION_ROOTS"))
+EXTENSIONS_DISABLED: frozenset[str] = frozenset(
+	item.strip().lower()
+	for item in getenv("REPOSITORIO_EXTENSIONS_DISABLED", "").split(",")
+	if item.strip()
+)
+EXTENSION_DATA_DIR = Path(
+	getenv("REPOSITORIO_EXTENSIONS_DATA_DIR", "").strip()
+	or str(Path(DATABASE_PATH).resolve().parent / "extensions_data")
+)

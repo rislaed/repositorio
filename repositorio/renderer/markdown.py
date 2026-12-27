@@ -68,10 +68,10 @@ def _parse_inline(text: str, *, force_bold: bool = False) -> list[_Span]:
 			spans.append(_Span(m.group(4), bold=force_bold, strike=True))
 		elif m.group(5) is not None:
 			spans.append(_Span(m.group(5), bold=force_bold, link=True))
-		elif m.group(6) is not None:
-			spans.append(_Span(m.group(6), bold=force_bold))
 		elif m.group(7) is not None:
 			spans.append(_Span(m.group(7), bold=force_bold))
+		elif m.group(8) is not None:
+			spans.append(_Span(m.group(8), bold=force_bold))
 
 		pos = m.end()
 

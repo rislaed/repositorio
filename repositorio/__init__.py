@@ -8,7 +8,8 @@ from aiohttp import web
 from .consts import WEBHOOK_SERVER_HOST, WEBHOOK_SERVER_PORT, DEBUGGING_ENABLED
 from .database import Database
 from .bot import create_bot, create_dispatcher
-from .server import create_webhook_app
+from .extensions import AppContext, load_extensions
+from .server import DeliveryDeduplicator, create_webhook_app
 from .transports import (
 	DiscordTransport,
 	NotificationDispatcher,
@@ -71,8 +72,24 @@ async def start():
 	set_settings_dispatcher(dispatcher)
 	set_filters_ui_dispatcher(dispatcher)
 
-	# Webhook server
-	app = create_webhook_app(db, dispatcher, preview_store=preview_store)
+	# Webhook server & unified extension context
+	dedup = DeliveryDeduplicator()
+	app = create_webhook_app(db, dispatcher, preview_store=preview_store, dedup=dedup)
+	app_ctx = AppContext(
+		bot=bot,
+		dispatcher=dispatcher,
+		db=db,
+		avatar_cache=avatar_cache,
+		preview_store=preview_store,
+		app=app,
+		dedup=dedup,
+	)
+	loaded_exts = await load_extensions(app_ctx)
+	if loaded_exts:
+		log.info("Loaded %d extension(s): %s", len(loaded_exts), ", ".join(ext.manifest.name for ext in loaded_exts))
+	app_ctx.mount_routers(dp)
+	await app_ctx.run_startup_hooks()
+
 	runner = web.AppRunner(app)
 	await runner.setup()
 	site = web.TCPSite(runner, WEBHOOK_SERVER_HOST, WEBHOOK_SERVER_PORT)
@@ -88,6 +105,7 @@ async def start():
 		raise
 	finally:
 		log.info("Shutting down...")
+		await app_ctx.run_shutdown_hooks()
 		await runner.cleanup()
 		await avatar_cache.close()
 		await db.close()

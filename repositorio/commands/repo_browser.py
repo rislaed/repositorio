@@ -86,10 +86,12 @@ def format_repo_status_icon(repo: Repository) -> str:
 
 
 def build_manual_webhook_instructions(repo: Repository, tr: Translator) -> str:
-	"""Format copy-ready manual webhook URL, secret, and setup instructions for GitHub/GitLab."""
+	"""Format copy-ready manual webhook URL, secret, and setup instructions for any registered platform."""
 	adapter = get_platform(repo.platform)
 	hook_path = adapter.hook_path if adapter else f"/{repo.platform}/hook"
 	webhook_url = f"{WEBHOOK_BASE_URL}{hook_path}"
+	if adapter is not None and adapter.manual_hook_fn is not None:
+		return adapter.manual_hook_fn(repo.full_name, webhook_url, repo.webhook_secret, tr)
 	scope_note = tr.t("bot.manual_hook_org_note") if is_org_target(repo.full_name) else ""
 	key = "bot.manual_hook_gitlab" if repo.platform == "gitlab" else "bot.manual_hook_github"
 	return tr.t(
@@ -419,7 +421,7 @@ def _action_rows(
 
 async def refresh_remote_repos(state: BrowserState) -> list[tuple[str, str]]:
 	"""Fetch accessible `(platform, full_name)` pairs and collect any per-platform API diagnostics."""
-	adapters = list(PLATFORMS.values())
+	adapters = [a for a in PLATFORMS.values() if a.supports_remote_repos]
 	results = await asyncio.gather(*(a.fetch_accessible_repos() for a in adapters), return_exceptions=True)
 	items: list[tuple[str, str]] = []
 	errors: dict[str, str] = {}

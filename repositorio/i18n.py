@@ -15,18 +15,45 @@ class LocaleInfo:
 
 
 _cache: dict[str, dict] | None = None
+_extra_locale_dirs: list[Path] = []
+
+
+def _deep_merge(base: dict, overlay: dict) -> dict:
+	merged = dict(base)
+	for key, val in overlay.items():
+		if isinstance(val, dict) and isinstance(merged.get(key), dict):
+			merged[key] = _deep_merge(merged[key], val)
+		else:
+			merged[key] = val
+	return merged
+
+
+def _load_dir_into(target: dict[str, dict], directory: Path) -> None:
+	if not directory.exists():
+		return
+	for path in sorted(directory.glob("*.toml")):
+		with path.open("rb") as f:
+			data = tomllib.load(f)
+		code = str((data.get("meta") or {}).get("code") or path.stem).lower()
+		target[code] = _deep_merge(target[code], data) if code in target else data
+
+
+def register_locale_dir(locales_dir: Path) -> None:
+	"""Register an additional directory of `*.toml` locale overlays (idempotent)."""
+	resolved = Path(locales_dir).resolve()
+	if resolved not in _extra_locale_dirs:
+		_extra_locale_dirs.append(resolved)
+		global _cache
+		_cache = None
 
 
 def reload_locales(locales_dir: Path = LOCALES_DIR) -> dict[str, dict]:
-	"""Load all *.toml locale files from *locales_dir*."""
+	"""Load all *.toml locale files from *locales_dir* plus registered extension overlays."""
 	global _cache
 	loaded: dict[str, dict] = {}
-	if locales_dir.exists():
-		for path in sorted(locales_dir.glob("*.toml")):
-			with path.open("rb") as f:
-				data = tomllib.load(f)
-			code = (data.get("meta") or {}).get("code") or path.stem
-			loaded[str(code).lower()] = data
+	_load_dir_into(loaded, locales_dir)
+	for extra_dir in _extra_locale_dirs:
+		_load_dir_into(loaded, extra_dir)
 	_cache = loaded
 	return loaded
 

@@ -80,6 +80,7 @@ class PlatformAdapter:
 	supports_diff: bool = True
 	supports_remote_repos: bool = True
 	supports_manual_add: bool = True
+	supports_delete: bool = True
 
 	async def create_webhook(self, full_name: str, webhook_url: str, secret: str) -> str:
 		return await asyncio.to_thread(self.create_webhook_sync, full_name, webhook_url, secret)

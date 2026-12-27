@@ -262,7 +262,7 @@ async def test_extension_discovery_isolation_and_context(tmp_path: Path):
 
 	import alpha_ext
 	assert ("setup", "alpha", False, True) in alpha_ext.events
-	assert ("route", "/ext/alpha/webhook", "alpha.db") in alpha_ext.events
+	assert ("route", "/webhook", "alpha.db") in alpha_ext.events
 	assert ctx.is_owner(999) is True
 	assert ctx.is_owner(1) is False
 
@@ -341,10 +341,43 @@ async def test_icmods_moderation_sibling_extension_smoke(tmp_path: Path):
 		assert len(loaded_real) == 1
 		await ctx_real.run_startup_hooks()
 
-		repo = await real_db.get_repository("icmods/moderation", platform="icmods")
+		repo = await real_db.get_repository("inner-core.org/moderation", platform="icmods")
 		assert repo is not None and repo.webhook_id == "extension"
 		assert repo_web_url("icmods", repo.full_name) == "https://inner-core.org/moderation"
 		assert get_platform_events("icmods") == ("project_review", "report_created", "automod_rejected")
+
+		from repositorio.commands import settings as settings_cmd, repos as repos_cmd
+		from repositorio.platforms import get_platform
+		assert get_platform("icmods").supports_delete is False
+		old_sdb, old_rdb = settings_cmd._db, repos_cmd._db
+		settings_cmd.set_database(real_db)
+		repos_cmd.set_database(real_db)
+		try:
+			_, repo_kb = await settings_cmd.build_repo_detail_view(real_db, repo, get_translator("ru"))
+			repo_cbs = [b.callback_data for row in repo_kb.inline_keyboard for b in row]
+			assert not any((cb or "").startswith("cfg:repodelask:") for cb in repo_cbs)
+
+			alerts: list[str] = []
+			class _FakeCb:
+				data = f"cfg:repodel:{repo.id}"
+				from_user = SimpleNamespace(id=42, language_code="ru")
+				message = SimpleNamespace(chat=SimpleNamespace(id=10))
+				async def answer(self, text="", show_alert=False):
+					alerts.append(text)
+			await settings_cmd.cb_settings_navigation(_FakeCb())
+			assert alerts and await real_db.get_repository_by_id(repo.id) is not None
+
+			replies: list[str] = []
+			class _FakeMsg:
+				text = "/remove icmods inner-core.org/moderation"
+				from_user = SimpleNamespace(id=42, language_code="ru")
+				async def answer(self, text, **_kwargs):
+					replies.append(text)
+			await repos_cmd.cmd_remove(_FakeMsg())
+			assert replies and await real_db.get_repository_by_id(repo.id) is not None
+		finally:
+			settings_cmd.set_database(old_sdb)
+			repos_cmd.set_database(old_rdb)
 
 		sub_id = await real_db.add_subscription(
 			repo.id, "777001", events='["report_created","automod_rejected"]', transport="telegram", lang="ru",
@@ -379,7 +412,7 @@ async def test_icmods_moderation_sibling_extension_smoke(tmp_path: Path):
 		assert any("Язык" in lbl for lbl in opt_labels)
 
 		hook_text = build_manual_webhook_instructions(repo, tr_ru)
-		assert "/ext/icmods_moderation/webhook" in hook_text
+		assert "/icmods/hook" in hook_text
 
 		dry_event = build_dry_run_event(repo.full_name, repo.platform, sub=sub)
 		assert get_event_type_name(dry_event) == "report_created"

@@ -179,12 +179,19 @@ async def cmd_remove(message: Message):
 		raw = parts[1].strip("/")
 		full_name = raw if "/" in raw else normalize_target_name(raw)
 
+	existing = await _db.get_repository(full_name, platform=platform)
+	if not existing:
+		await message.answer(tr.t("bot.remove_not_found", repo=escape(full_name)))
+		return
+	adapter = get_platform(existing.platform)
+	if adapter is not None and not adapter.supports_delete:
+		await message.answer(tr.t("bot.cfg_repo_delete_disabled"))
+		return
 	repo = await _db.remove_repository(full_name, platform=platform)
 	if not repo:
 		await message.answer(tr.t("bot.remove_not_found", repo=escape(full_name)))
 		return
 
-	adapter = get_platform(repo.platform)
 	if is_managed_webhook_id(repo.webhook_id) and adapter is not None:
 		try:
 			await adapter.delete_webhook(repo.full_name, repo.webhook_id)

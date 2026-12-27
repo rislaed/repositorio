@@ -260,17 +260,23 @@ async def build_repo_detail_view(
 			callback_data=f"cfg:hookinfo:{repo.id}",
 		),
 	])
-	buttons.append([
-		InlineKeyboardButton(
-			text=tr.t("bot.cfg_btn_delete_repo"),
-			callback_data=f"cfg:repodelask:{repo.id}",
-		),
+	adapter = get_platform(repo.platform)
+	footer_row: list[InlineKeyboardButton] = []
+	if adapter is None or adapter.supports_delete:
+		footer_row.append(
+			InlineKeyboardButton(
+				text=tr.t("bot.cfg_btn_delete_repo"),
+				callback_data=f"cfg:repodelask:{repo.id}",
+			)
+		)
+	footer_row.extend([
 		InlineKeyboardButton(
 			text=tr.t("bot.cfg_btn_test_delivery"),
 			callback_data=f"cfg:test:{repo.id}",
 		),
 		InlineKeyboardButton(text=tr.t("bot.cfg_btn_back"), callback_data="cfg:repos"),
 	])
+	buttons.append(footer_row)
 	return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
@@ -930,6 +936,10 @@ async def cb_settings_navigation(callback: CallbackQuery):
 		if repo is None:
 			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
 			return
+		adapter = get_platform(repo.platform)
+		if adapter is not None and not adapter.supports_delete:
+			await safe_answer_callback(callback, tr.t("bot.cfg_repo_delete_disabled"), show_alert=True)
+			return
 		subs = await _db.get_subscriptions_by_repo_id(repo.id)
 		text = tr.t(
 			"bot.cfg_repo_del_confirm",
@@ -948,11 +958,18 @@ async def cb_settings_navigation(callback: CallbackQuery):
 
 	if action == "repodel" and len(parts) >= 3:
 		repo_id = _safe_int(parts[2])
-		repo = await _db.remove_repository_by_id(repo_id) if repo_id is not None else None
+		existing_repo = await _db.get_repository_by_id(repo_id) if repo_id is not None else None
+		if existing_repo is None:
+			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
+			return
+		adapter = get_platform(existing_repo.platform)
+		if adapter is not None and not adapter.supports_delete:
+			await safe_answer_callback(callback, tr.t("bot.cfg_repo_delete_disabled"), show_alert=True)
+			return
+		repo = await _db.remove_repository_by_id(repo_id)
 		if repo is None:
 			await safe_answer_callback(callback, tr.t("bot.cfg_missing_item"), show_alert=True)
 			return
-		adapter = get_platform(repo.platform)
 		if is_managed_webhook_id(repo.webhook_id) and adapter is not None:
 			try:
 				await adapter.delete_webhook(repo.full_name, repo.webhook_id)

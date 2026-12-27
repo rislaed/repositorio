@@ -99,7 +99,7 @@ class AppContext:
 		self._runtime = runtime or _SharedRuntime()
 
 	def for_extension(self, name: str) -> AppContext:
-		"""Return a scoped view sharing core services with isolated data dir and route prefix."""
+		"""Return a scoped view sharing core services with an isolated data dir."""
 		safe_name = name.strip().lower().replace(" ", "_")
 		return AppContext(
 			bot=self.bot,
@@ -215,14 +215,9 @@ class AppContext:
 		method: str,
 		path: str,
 		handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
-		*,
-		raw_path: bool = False,
 	) -> str:
 		norm_method = method.strip().upper()
 		norm_path = path if path.startswith("/") else f"/{path}"
-		if not raw_path and self.scope != "core":
-			prefix = f"/ext/{self.scope}"
-			norm_path = f"{prefix}{'' if norm_path == '/' else norm_path}"
 		key = (norm_method, norm_path)
 		if key in self._runtime.routes:
 			raise ValueError(f"Route {norm_method} {norm_path} is already registered")

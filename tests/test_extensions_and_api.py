@@ -700,5 +700,29 @@ async def test_binding_event_pings_ui_persistence_and_delivery(tmp_path: Path):
 		assert captured
 		assert captured[0].get("caption") == "🔔 @Owner @OnCall"
 		assert not captured[0].get("disable_notification")
+
+		# Regression: group unbind confirmation must import mask_subscription_target
+		from repositorio.commands import group as group_cmd
+		old_gdb = group_cmd._db
+		group_cmd.set_database(db)
+		edited: list[tuple[str, object]] = []
+
+		class FakeMsg:
+			chat = SimpleNamespace(id=-100123, title="Test Group")
+			async def edit_text(self, txt, reply_markup=None):
+				edited.append((txt, reply_markup))
+
+		class FakeCallback:
+			data = f"grpcfg:delask:{sub_id}"
+			from_user = SimpleNamespace(id=42, language_code="ru")
+			message = FakeMsg()
+			async def answer(self, *_args, **_kwargs):
+				pass
+
+		try:
+			await group_cmd.cb_group_navigation(FakeCallback())
+			assert edited and "acme/demo" in edited[0][0]
+		finally:
+			group_cmd.set_database(old_gdb)
 	finally:
 		await db.close()

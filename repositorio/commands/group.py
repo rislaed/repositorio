@@ -14,7 +14,7 @@ from ..database import Database, Repository, Subscription
 from ..filters import split_rule_tokens
 from ..i18n import Translator, get_user_translator
 from ..platforms import get_platform_events
-from ..transports import VALID_EVENTS
+from ..transports import VALID_EVENTS, mask_subscription_target
 from ..utils.restrictions import GroupOwner
 from .filters_ui import (
 	HasPendingRuleInput,
